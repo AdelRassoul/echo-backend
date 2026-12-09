@@ -14,6 +14,8 @@ class AppUser(Base):
     is_active = Column(Boolean, nullable=False, default=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
     last_login_at = Column(DateTime(timezone=True), nullable=True)
+    is_verified = Column(Boolean, nullable=False, default=False)
+    verification_code = Column(Text, nullable=True)
 
 class Device(Base):
     __tablename__ = "device"
@@ -48,3 +50,4 @@ class Backup(Base):
     includes_library = Column(Boolean, nullable=False, default=True)
     app_schema_version = Column(Integer, nullable=False, default=1)
     created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
+

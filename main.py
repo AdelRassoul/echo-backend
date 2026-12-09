@@ -1,6 +1,6 @@
 from fastapi import FastAPI, HTTPException, Depends
 from sqlalchemy import select
-from pydantic import BaseModel
+from pydantic import BaseModel, EmailStr
 from database import AsyncSessionLocal
 from models import AppUser
 from security import hash_password, verify_password
@@ -8,6 +8,8 @@ from models import Device, OfflineLease
 from security import generate_token, hash_token, verify_token
 from datetime import datetime, timedelta, timezone
 from fastapi.middleware.cors import CORSMiddleware
+from email_service import generate_verification_code, send_verification_email
+
 
 app = FastAPI()
 app.add_middleware(
@@ -48,25 +50,35 @@ async def register(user: UserRegister, db=Depends(get_db)):
     if result.scalar_one_or_none():
         raise HTTPException(status_code=400, detail="Username already taken")
     
-    # 2. Check if email exists (if provided)
+    # 2. Check if email exists
     if user.email:
         result = await db.execute(select(AppUser).where(AppUser.email == user.email))
         if result.scalar_one_or_none():
             raise HTTPException(status_code=400, detail="Email already registered")
 
-    # 3. Hash password and create user
+    # 3. Generate verification code
+    code = generate_verification_code()
+    print(f"🔥 DEBUG: Verification code for {user.email} is {code}") # Print to terminal just in case!
+
+    # 4. Hash password and create user
     new_user = AppUser(
         username=user.username,
         display_name=user.display_name,
         email=user.email,
-        password_hash=hash_password(user.password)
+        password_hash=hash_password(user.password),
+        is_verified=False,
+        verification_code=code
     )
     
     db.add(new_user)
     await db.commit()
     await db.refresh(new_user)
 
-    return {"message": "User registered successfully", "user_id": new_user.user_id}
+    # 5. Send the email!
+    if user.email:
+        send_verification_email(user.email, code)
+
+    return {"message": "User registered! Please check your email for the verification code.", "user_id": new_user.user_id}
 
 
 class UserLogin(BaseModel):
@@ -195,3 +207,32 @@ async def revoke_device(token_data: TokenData, db=Depends(get_db)):
     await db.commit()
     
     return {"message": "Device successfully logged out and token revoked"}
+
+
+
+
+class VerifyEmailRequest(BaseModel):
+    email: EmailStr
+    code: str
+
+@app.post("/verify-email")
+async def verify_email(request: VerifyEmailRequest, db=Depends(get_db)):
+    # 1. Find the user
+    result = await db.execute(select(AppUser).where(AppUser.email == request.email))
+    user = result.scalar_one_or_none()
+    
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    if user.is_verified:
+        return {"message": "Email already verified!"}
+        
+    # 2. Check the code
+    if user.verification_code != request.code:
+        raise HTTPException(status_code=400, detail="Invalid verification code")
+        
+    # 3. Mark as verified and clear the code
+    user.is_verified = True
+    user.verification_code = None 
+    await db.commit()
+    
+    return {"message": "Email verified successfully! You can now log in."}
