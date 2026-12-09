@@ -1,0 +1,50 @@
+from sqlalchemy import Column, BigInteger, Text, Boolean, DateTime, Integer, ForeignKey, UniqueConstraint
+from sqlalchemy.orm import declarative_base
+from datetime import datetime
+
+Base = declarative_base()
+
+class AppUser(Base):
+    __tablename__ = "app_user"
+    user_id = Column(BigInteger, primary_key=True, autoincrement=True)
+    username = Column(Text, nullable=False)
+    display_name = Column(Text, nullable=False)
+    email = Column(Text, nullable=True)
+    password_hash = Column(Text, nullable=False)
+    is_active = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
+    last_login_at = Column(DateTime(timezone=True), nullable=True)
+
+class Device(Base):
+    __tablename__ = "device"
+    device_id = Column(BigInteger, primary_key=True, autoincrement=True)
+    user_id = Column(BigInteger, ForeignKey("app_user.user_id", ondelete="CASCADE"), nullable=False)
+    device_name = Column(Text, nullable=False)
+    platform = Column(Text, nullable=True)
+    first_seen_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
+    last_seen_at = Column(DateTime(timezone=True), nullable=True)
+    revoked = Column(Boolean, nullable=False, default=False)
+    __table_args__ = (UniqueConstraint('user_id', 'device_name', name='uq_device_user_name'),)
+
+class OfflineLease(Base):
+    __tablename__ = "offline_lease"
+    lease_id = Column(BigInteger, primary_key=True, autoincrement=True)
+    user_id = Column(BigInteger, ForeignKey("app_user.user_id", ondelete="CASCADE"), nullable=False)
+    device_id = Column(BigInteger, ForeignKey("device.device_id", ondelete="CASCADE"), nullable=False)
+    token_hash = Column(Text, nullable=False, unique=True)
+    issued_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    revoked = Column(Boolean, nullable=False, default=False)
+
+class Backup(Base):
+    __tablename__ = "backup"
+    backup_id = Column(BigInteger, primary_key=True, autoincrement=True)
+    user_id = Column(BigInteger, ForeignKey("app_user.user_id", ondelete="CASCADE"), nullable=False)
+    device_id = Column(BigInteger, ForeignKey("device.device_id", ondelete="SET NULL"), nullable=True)
+    storage_path = Column(Text, nullable=False, unique=True)
+    size_bytes = Column(BigInteger, nullable=False)
+    sha256 = Column(Text, nullable=False)
+    encrypted = Column(Boolean, nullable=False, default=True)
+    includes_library = Column(Boolean, nullable=False, default=True)
+    app_schema_version = Column(Integer, nullable=False, default=1)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
