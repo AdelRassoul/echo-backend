@@ -21,6 +21,10 @@ app.add_middleware(
        allow_headers=["*"],  # Allows all headers (like Authorization)
    )
 
+@app.get("/")
+def read_root():
+  return {"message": "Echo Backend is running!"}
+
 # Helper to get a database session
 async def get_db():
     async with AsyncSessionLocal() as session:
