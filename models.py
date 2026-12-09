@@ -16,6 +16,7 @@ class AppUser(Base):
     last_login_at = Column(DateTime(timezone=True), nullable=True)
     is_verified = Column(Boolean, nullable=False, default=False)
     verification_code = Column(Text, nullable=True)
+    verification_code_created_at = Column(DateTime(timezone=True), nullable=True)
 
 class Device(Base):
     __tablename__ = "device"
