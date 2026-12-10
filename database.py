@@ -17,7 +17,6 @@ if db_url:
     if db_url.startswith("postgresql://"):
         db_url = db_url.replace("postgresql://", "postgresql+asyncpg://", 1)
 
-print(f"🔥 Clean URL for SQLAlchemy: {db_url}")
 
 # 4. Pass SSL requirement explicitly via connect_args
 engine = create_async_engine(
