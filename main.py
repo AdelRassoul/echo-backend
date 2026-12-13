@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException, Depends
+from fastapi import FastAPI, HTTPException, Depends, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import select
 from pydantic import BaseModel, EmailStr
@@ -89,30 +89,32 @@ def health_check():
 # REGISTRATION & EMAIL VERIFICATION
 # =============================================================================
 @app.post("/register")
-async def register(user: UserRegister, db=Depends(get_db)):
+async def register(
+    user: UserRegister, 
+    db=Depends(get_db), 
+    background_tasks: BackgroundTasks = BackgroundTasks()
+):
     username = user.username.strip()
     email = user.email.lower().strip()
     now = datetime.now(timezone.utc)
 
-    # 1. Check if email exists
+    # 1. Check email
     result = await db.execute(select(AppUser).where(AppUser.email == email))
     existing_email = result.scalar_one_or_none()
     
-    # 2. If email exists and is verified, hard stop
     if existing_email and existing_email.is_verified:
         raise HTTPException(status_code=400, detail="Email already registered")
 
-    # 3. Check if username exists
+    # 2. Check username
     result = await db.execute(select(AppUser).where(AppUser.username == username))
     existing_username = result.scalar_one_or_none()
     
-    # 4. If username is taken by a VERIFIED account with a different email, block it
     if existing_username and existing_username.is_verified and existing_username.email != email:
         raise HTTPException(status_code=400, detail="Username already taken")
 
     code = generate_verification_code()
 
-    # 5. If email exists (unverified), RECLAIM it completely - overwrite everything
+    # 3. Reclaim unverified email (overwrites everything)
     if existing_email:
         existing_email.username = username
         existing_email.display_name = user.display_name
@@ -120,14 +122,19 @@ async def register(user: UserRegister, db=Depends(get_db)):
         existing_email.verification_code = code
         existing_email.verification_code_created_at = now
         await db.commit()
-        send_verification_email(email, code)
+        background_tasks.add_task(send_verification_email, email, code)
         return {
             "message": "We sent a new verification code to your email.",
             "email": email,
             "needs_verification": True
         }
 
-    # 6. Brand new account
+    # 4. Free up unverified username squatter (prevents DB Unique Constraint crash)
+    if existing_username and not existing_username.is_verified:
+        await db.delete(existing_username)
+        await db.flush()
+
+    # 5. Brand new account
     new_user = AppUser(
         username=username,
         display_name=user.display_name,
@@ -141,8 +148,7 @@ async def register(user: UserRegister, db=Depends(get_db)):
     await db.commit()
     await db.refresh(new_user)
 
-    send_verification_email(email, code)
-
+    background_tasks.add_task(send_verification_email, email, code)
     return {
         "message": "Account created! Check your email for the verification code.",
         "email": email,
@@ -152,64 +158,64 @@ async def register(user: UserRegister, db=Depends(get_db)):
 
 @app.post("/verify-email")
 async def verify_email(request: VerifyEmailRequest, db=Depends(get_db)):
-    # 1. Normalize email to prevent casing issues
     email = request.email.lower().strip()
-    print(f"🔥 DEBUG: Verifying email: {email} with code: {request.code}")
     
     result = await db.execute(select(AppUser).where(AppUser.email == email))
     user = result.scalar_one_or_none()
 
     if not user:
-        print("❌ DEBUG: User not found")
         raise HTTPException(status_code=404, detail="User not found")
-    
     if user.is_verified:
-        print("✅ DEBUG: Already verified")
         return {"message": "Email already verified!"}
 
     if user.verification_code != request.code:
-        print(f"❌ DEBUG: Code mismatch. DB has: {user.verification_code}")
         raise HTTPException(status_code=400, detail="Invalid verification code")
 
-    # 2. Check expiration
+    # Check expiration (with timezone safety)
     if user.verification_code_created_at:
-        elapsed = (datetime.now(timezone.utc) - user.verification_code_created_at).total_seconds()
+        created_at = user.verification_code_created_at
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=timezone.utc)
+        
+        elapsed = (datetime.now(timezone.utc) - created_at).total_seconds()
         if elapsed > 600:
-            print(f"❌ DEBUG: Code expired. Elapsed: {elapsed}s")
             raise HTTPException(status_code=400, detail="Verification code expired. Request a new code.")
 
-    # 3. THE CRITICAL COMMIT BLOCK
     try:
-        print("🔥 DEBUG: Attempting to update DB and commit...")
         user.is_verified = True
         user.verification_code = None
         user.verification_code_created_at = None
-        
         await db.commit()
-        print("✅ SUCCESS: DB commit successful!")
-        
     except Exception as e:
-        print(f"❌ CRITICAL DB COMMIT ERROR: {type(e).__name__}: {e}")
         await db.rollback()
-        raise HTTPException(status_code=500, detail=f"Database error: {str(e)}")
+        raise HTTPException(status_code=500, detail="Database error during verification.")
 
     return {"message": "Email verified successfully! You can now log in."}
 
 
 @app.post("/resend-verification")
-async def resend_verification(request: ResendCodeRequest, db=Depends(get_db)):
-    result = await db.execute(select(AppUser).where(AppUser.email == request.email))
+async def resend_verification(
+    request: ResendCodeRequest, 
+    db=Depends(get_db),
+    background_tasks: BackgroundTasks = BackgroundTasks()
+):
+    email = request.email.lower().strip()
+    
+    result = await db.execute(select(AppUser).where(AppUser.email == email))
     user = result.scalar_one_or_none()
 
     if not user:
         return {"message": "If an account exists with this email, a new code has been sent."}
-
     if user.is_verified:
         return {"message": "Email already verified!"}
 
-    # 60-second cooldown
+    # 60-second cooldown (with timezone safety)
     if user.verification_code_created_at:
-        elapsed = (datetime.now(timezone.utc) - user.verification_code_created_at).total_seconds()
+        created_at = user.verification_code_created_at
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=timezone.utc)
+        
+        elapsed = (datetime.now(timezone.utc) - created_at).total_seconds()
         if elapsed < 60:
             raise HTTPException(
                 status_code=429,
@@ -219,9 +225,13 @@ async def resend_verification(request: ResendCodeRequest, db=Depends(get_db)):
     code = generate_verification_code()
     user.verification_code = code
     user.verification_code_created_at = datetime.now(timezone.utc)
-    await db.commit()
-
-    send_verification_email(request.email, code)
+    
+    try:
+        await db.commit()
+        background_tasks.add_task(send_verification_email, email, code)
+    except Exception as e:
+        await db.rollback()
+        raise HTTPException(status_code=500, detail="Database error. Please try again.")
 
     return {"message": "If an account exists with this email, a new code has been sent."}
 
