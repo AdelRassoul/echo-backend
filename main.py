@@ -120,7 +120,11 @@ async def register(user: UserRegister, db=Depends(get_db)):
         existing_email.verification_code = code
         existing_email.verification_code_created_at = now
         await db.commit()
-        send_verification_email(email, code)
+        print(f"🔥 DEBUG: About to call send_verification_email for {email}")
+        email_sent = send_verification_email(email, code)
+    
+        if not email_sent:
+            print("⚠️ WARNING: Email sending failed, but user was registered anyway.")
         return {
             "message": "We sent a new verification code to your email.",
             "email": email,

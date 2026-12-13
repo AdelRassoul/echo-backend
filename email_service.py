@@ -13,17 +13,26 @@ def generate_verification_code() -> str:
     return ''.join([str(secrets.randbelow(10)) for _ in range(6)])
 
 def send_verification_email(to_email: str, code: str) -> bool:
-    try:
-        # 1. Get API key from environment
-        api_key = os.getenv("BREVO_API_KEY")
-        if not api_key:
-            print("❌ ERROR: BREVO_API_KEY not found in environment variables!")
-            return False
+    print(f"🔥 DEBUG: Attempting to send email to {to_email}")
+    
+    # 1. Check if API key exists
+    api_key = os.getenv("BREVO_API_KEY")
+    if not api_key:
+        print("❌ CRITICAL ERROR: BREVO_API_KEY is missing from environment variables!")
+        return False
+    
+    # Mask the key for safety, but show first 10 chars to prove it loaded
+    masked_key = api_key[:10] + "..." + api_key[-4:] if len(api_key) > 14 else "INVALID_LENGTH"
+    print(f"🔥 DEBUG: API Key loaded (starts with): {masked_key}")
 
-        # 2. Initialize the client
+    try:
         client = Brevo(api_key=api_key)
         
-        # 3. Send the transactional email
+        # ⚠️ CRITICAL: This MUST be the exact email you verified in Brevo's "Senders & IP"
+        sender_email = "ad.rassoul110@gmail.com" # <--- YOU MUST CHANGE THIS LINE
+        
+        print(f"🔥 DEBUG: Using sender email: {sender_email}")
+        
         client.transactional_emails.send_transac_email(
             html_content=f"""
                 <h2>Welcome to Echo Cloud!</h2>
@@ -32,16 +41,15 @@ def send_verification_email(to_email: str, code: str) -> bool:
                 <p>This code expires in 10 minutes.</p>
             """,
             sender=SendTransacEmailRequestSender(
-                # ⚠️ CRITICAL: This MUST be the exact email you verified in Brevo's "Senders & IP"
-                email="your_verified_email@example.com", 
+                email=sender_email, 
                 name="Echo Cloud"
             ),
             subject="Verify your Echo Cloud account",
             to=[SendTransacEmailRequestToItem(email=to_email)],
         )
-        print(f"✅ Email successfully sent to {to_email}")
+        print(f"✅ SUCCESS: Email successfully sent to {to_email}")
         return True
         
     except Exception as e:
-        print(f"❌ Brevo Email Error: {e}")
+        print(f"❌ BREVO EXCEPTION: {type(e).__name__}: {e}")
         return False
