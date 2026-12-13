@@ -152,30 +152,46 @@ async def register(user: UserRegister, db=Depends(get_db)):
 
 @app.post("/verify-email")
 async def verify_email(request: VerifyEmailRequest, db=Depends(get_db)):
-    result = await db.execute(select(AppUser).where(AppUser.email == request.email))
+    # 1. Normalize email to prevent casing issues
+    email = request.email.lower().strip()
+    print(f"🔥 DEBUG: Verifying email: {email} with code: {request.code}")
+    
+    result = await db.execute(select(AppUser).where(AppUser.email == email))
     user = result.scalar_one_or_none()
 
     if not user:
+        print("❌ DEBUG: User not found")
         raise HTTPException(status_code=404, detail="User not found")
+    
     if user.is_verified:
+        print("✅ DEBUG: Already verified")
         return {"message": "Email already verified!"}
 
     if user.verification_code != request.code:
+        print(f"❌ DEBUG: Code mismatch. DB has: {user.verification_code}")
         raise HTTPException(status_code=400, detail="Invalid verification code")
 
-    # 10-minute expiration
+    # 2. Check expiration
     if user.verification_code_created_at:
         elapsed = (datetime.now(timezone.utc) - user.verification_code_created_at).total_seconds()
         if elapsed > 600:
-            raise HTTPException(
-                status_code=400,
-                detail="Verification code expired. Request a new code."
-            )
+            print(f"❌ DEBUG: Code expired. Elapsed: {elapsed}s")
+            raise HTTPException(status_code=400, detail="Verification code expired. Request a new code.")
 
-    user.is_verified = True
-    user.verification_code = None
-    user.verification_code_created_at = None
-    await db.commit()
+    # 3. THE CRITICAL COMMIT BLOCK
+    try:
+        print("🔥 DEBUG: Attempting to update DB and commit...")
+        user.is_verified = True
+        user.verification_code = None
+        user.verification_code_created_at = None
+        
+        await db.commit()
+        print("✅ SUCCESS: DB commit successful!")
+        
+    except Exception as e:
+        print(f"❌ CRITICAL DB COMMIT ERROR: {type(e).__name__}: {e}")
+        await db.rollback()
+        raise HTTPException(status_code=500, detail=f"Database error: {str(e)}")
 
     return {"message": "Email verified successfully! You can now log in."}
 
