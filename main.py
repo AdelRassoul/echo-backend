@@ -44,7 +44,7 @@ async def get_db():
 class UserRegister(BaseModel):
     username: str
     display_name: str
-    email: EmailStr          # required — verification needs it
+    email: EmailStr
     password: str
 
 
@@ -94,26 +94,25 @@ async def register(user: UserRegister, db=Depends(get_db)):
     email = user.email.lower().strip()
     now = datetime.now(timezone.utc)
 
-    # 1. Email already owned by a VERIFIED account -> hard stop
+    # 1. Check if email exists
     result = await db.execute(select(AppUser).where(AppUser.email == email))
     existing_email = result.scalar_one_or_none()
+    
+    # 2. If email exists and is verified, hard stop
     if existing_email and existing_email.is_verified:
         raise HTTPException(status_code=400, detail="Email already registered")
 
-    # 2. Username taken by a VERIFIED account
+    # 3. Check if username exists
     result = await db.execute(select(AppUser).where(AppUser.username == username))
     existing_username = result.scalar_one_or_none()
-    if existing_username and existing_username.is_verified:
+    
+    # 4. If username is taken by a VERIFIED account with a different email, block it
+    if existing_username and existing_username.is_verified and existing_username.email != email:
         raise HTTPException(status_code=400, detail="Username already taken")
-
-    # 3. Free up a squatted username (unverified)
-    if existing_username and not existing_username.is_verified:
-        await db.delete(existing_username)
-        await db.flush()
 
     code = generate_verification_code()
 
-    # 4. Unverified account with this email -> RECLAIM it with new credentials
+    # 5. If email exists (unverified), RECLAIM it completely - overwrite everything
     if existing_email:
         existing_email.username = username
         existing_email.display_name = user.display_name
@@ -128,7 +127,7 @@ async def register(user: UserRegister, db=Depends(get_db)):
             "needs_verification": True
         }
 
-    # 5. Brand new account
+    # 6. Brand new account
     new_user = AppUser(
         username=username,
         display_name=user.display_name,
@@ -187,7 +186,6 @@ async def resend_verification(request: ResendCodeRequest, db=Depends(get_db)):
     user = result.scalar_one_or_none()
 
     if not user:
-        # Don't reveal whether the email exists (security)
         return {"message": "If an account exists with this email, a new code has been sent."}
 
     if user.is_verified:
