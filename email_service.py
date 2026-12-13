@@ -10,27 +10,29 @@ from brevo.transactional_emails import (
 load_dotenv()
 
 def generate_verification_code() -> str:
-    """Generate a 6-digit verification code"""
     return ''.join([str(secrets.randbelow(10)) for _ in range(6)])
 
 def send_verification_email(to_email: str, code: str) -> bool:
-    """Send a verification email with the code using modern Brevo SDK"""
     try:
-        # 1. Initialize the client with your API key
+        # 1. Get API key from environment
         api_key = os.getenv("BREVO_API_KEY")
+        if not api_key:
+            print("❌ ERROR: BREVO_API_KEY not found in environment variables!")
+            return False
+
+        # 2. Initialize the client
         client = Brevo(api_key=api_key)
         
-        # 2. Send the email
+        # 3. Send the transactional email
         client.transactional_emails.send_transac_email(
             html_content=f"""
                 <h2>Welcome to Echo Cloud!</h2>
                 <p>Your verification code is:</p>
                 <h1 style="color: #4F46E5; font-size: 32px; letter-spacing: 5px;">{code}</h1>
                 <p>This code expires in 10 minutes.</p>
-                <p>If you didn't request this, please ignore this email.</p>
             """,
             sender=SendTransacEmailRequestSender(
-                # ⚠️ CRITICAL: Replace this with the email you verified in Brevo!
+                # ⚠️ CRITICAL: This MUST be the exact email you verified in Brevo's "Senders & IP"
                 email="your_verified_email@example.com", 
                 name="Echo Cloud"
             ),
