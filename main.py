@@ -58,7 +58,7 @@ class DeviceLogin(BaseModel):
     password: str
     device_uuid: str
     device_name: str
-    platform: str | None = None  # optional, from frontend
+    platform: str | None = None
 
 
 class TokenData(BaseModel):
@@ -75,11 +75,13 @@ class ResendCodeRequest(BaseModel):
 
 
 class DeviceRename(BaseModel):
+    token: str
     device_uuid: str
     new_name: str
 
 
 class DeviceRevokeByUUID(BaseModel):
+    token: str
     device_uuid: str
 
 
@@ -312,7 +314,7 @@ async def device_login(device_data: DeviceLogin, db=Depends(get_db)):
         if device_data.platform:
             device.platform = device_data.platform
         device.last_seen_at = now
-        device.revoked = False  # reactivating a previously revoked device
+        device.revoked = False
 
     # Create lease
     secret_part = generate_token()
@@ -454,8 +456,10 @@ async def get_user_devices(token_data: TokenData, db=Depends(get_db)):
 
 
 @app.post("/device/rename")
-async def rename_device(request: DeviceRename, token_data: TokenData, db=Depends(get_db)):
+async def rename_device(request: DeviceRename, db=Depends(get_db)):
     """Rename a device (user-friendly name only)"""
+    token_data = TokenData(token=request.token)
+    
     try:
         lease_id_str, secret_part = token_data.token.split(".", 1)
         lease_id = int(lease_id_str)
@@ -489,8 +493,10 @@ async def rename_device(request: DeviceRename, token_data: TokenData, db=Depends
 
 
 @app.post("/device/revoke-by-uuid")
-async def revoke_device_by_uuid(request: DeviceRevokeByUUID, token_data: TokenData, db=Depends(get_db)):
+async def revoke_device_by_uuid(request: DeviceRevokeByUUID, db=Depends(get_db)):
     """Revoke a specific device by UUID"""
+    token_data = TokenData(token=request.token)
+    
     try:
         lease_id_str, secret_part = token_data.token.split(".", 1)
         lease_id = int(lease_id_str)
