@@ -378,6 +378,7 @@ async def renew_lease(token_data: TokenData, db=Depends(get_db)):
 
 @app.post("/device/revoke")
 async def revoke_device(token_data: TokenData, db=Depends(get_db)):
+    """Full logout - deletes the lease from database (for guest/shared devices)"""
     try:
         lease_id_str, secret_part = token_data.token.split(".", 1)
         lease_id = int(lease_id_str)
@@ -390,17 +391,11 @@ async def revoke_device(token_data: TokenData, db=Depends(get_db)):
     if not lease or not verify_token(secret_part, lease.token_hash):
         raise HTTPException(status_code=401, detail="Invalid token")
 
-    lease.revoked = True
-
-    # Also mark the device as revoked
-    result = await db.execute(select(Device).where(Device.device_id == lease.device_id))
-    device = result.scalar_one_or_none()
-    if device:
-        device.revoked = True
-
+    # Actually DELETE the lease from the database
+    await db.delete(lease)
     await db.commit()
 
-    return {"message": "Device successfully logged out and token revoked"}
+    return {"message": "Device logged out and lease deleted"}
 
 
 # =============================================================================
@@ -494,7 +489,7 @@ async def rename_device(request: DeviceRename, db=Depends(get_db)):
 
 @app.post("/device/revoke-by-uuid")
 async def revoke_device_by_uuid(request: DeviceRevokeByUUID, db=Depends(get_db)):
-    """Revoke a specific device by UUID"""
+    """Revoke a specific device by UUID - deletes all leases for that device"""
     token_data = TokenData(token=request.token)
     
     try:
@@ -506,7 +501,7 @@ async def revoke_device_by_uuid(request: DeviceRevokeByUUID, db=Depends(get_db))
     result = await db.execute(select(OfflineLease).where(OfflineLease.lease_id == lease_id))
     lease = result.scalar_one_or_none()
 
-    if not lease or lease.revoked or not verify_token(secret_part, lease.token_hash):
+    if not lease or not verify_token(secret_part, lease.token_hash):
         raise HTTPException(status_code=401, detail="Invalid token")
 
     if lease.expires_at < datetime.now(timezone.utc):
@@ -523,19 +518,19 @@ async def revoke_device_by_uuid(request: DeviceRevokeByUUID, db=Depends(get_db))
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
 
-    # Revoke all leases for this device
+    # DELETE all leases for this device
     result = await db.execute(
         select(OfflineLease).where(OfflineLease.device_id == device.device_id)
     )
     device_leases = result.scalars().all()
 
     for device_lease in device_leases:
-        device_lease.revoked = True
+        await db.delete(device_lease)
 
     device.revoked = True
     await db.commit()
 
-    return {"message": "Device has been revoked"}
+    return {"message": "Device revoked and all leases deleted"}
 
 
 # =============================================================================
