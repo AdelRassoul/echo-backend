@@ -22,6 +22,7 @@ class Device(Base):
     __tablename__ = "device"
     device_id = Column(BigInteger, primary_key=True, autoincrement=True)
     user_id = Column(BigInteger, ForeignKey("app_user.user_id", ondelete="CASCADE"), nullable=False)
+    device_uuid = Column(Text, unique=True, nullable=True)  # <-- ONLY NEW FIELD
     device_name = Column(Text, nullable=False)
     platform = Column(Text, nullable=True)
     first_seen_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
@@ -51,4 +52,3 @@ class Backup(Base):
     includes_library = Column(Boolean, nullable=False, default=True)
     app_schema_version = Column(Integer, nullable=False, default=1)
     created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
-

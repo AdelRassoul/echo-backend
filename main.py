@@ -1,6 +1,6 @@
 from fastapi import FastAPI, HTTPException, Depends, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import select
+from sqlalchemy import select, delete
 from pydantic import BaseModel, EmailStr
 from datetime import datetime, timedelta, timezone
 
@@ -56,7 +56,9 @@ class UserLogin(BaseModel):
 class DeviceLogin(BaseModel):
     username: str
     password: str
+    device_uuid: str
     device_name: str
+    platform: str | None = None  # optional, from frontend
 
 
 class TokenData(BaseModel):
@@ -70,6 +72,15 @@ class VerifyEmailRequest(BaseModel):
 
 class ResendCodeRequest(BaseModel):
     email: EmailStr
+
+
+class DeviceRename(BaseModel):
+    device_uuid: str
+    new_name: str
+
+
+class DeviceRevokeByUUID(BaseModel):
+    device_uuid: str
 
 
 # =============================================================================
@@ -90,8 +101,8 @@ def health_check():
 # =============================================================================
 @app.post("/register")
 async def register(
-    user: UserRegister, 
-    db=Depends(get_db), 
+    user: UserRegister,
+    db=Depends(get_db),
     background_tasks: BackgroundTasks = BackgroundTasks()
 ):
     username = user.username.strip()
@@ -101,20 +112,20 @@ async def register(
     # 1. Check email
     result = await db.execute(select(AppUser).where(AppUser.email == email))
     existing_email = result.scalar_one_or_none()
-    
+
     if existing_email and existing_email.is_verified:
         raise HTTPException(status_code=400, detail="Email already registered")
 
     # 2. Check username
     result = await db.execute(select(AppUser).where(AppUser.username == username))
     existing_username = result.scalar_one_or_none()
-    
+
     if existing_username and existing_username.is_verified and existing_username.email != email:
         raise HTTPException(status_code=400, detail="Username already taken")
 
     code = generate_verification_code()
 
-    # 3. Reclaim unverified email (overwrites everything)
+    # 3. Reclaim unverified email
     if existing_email:
         existing_email.username = username
         existing_email.display_name = user.display_name
@@ -129,7 +140,7 @@ async def register(
             "needs_verification": True
         }
 
-    # 4. Free up unverified username squatter (prevents DB Unique Constraint crash)
+    # 4. Free up unverified username squatter
     if existing_username and not existing_username.is_verified:
         await db.delete(existing_username)
         await db.flush()
@@ -159,7 +170,7 @@ async def register(
 @app.post("/verify-email")
 async def verify_email(request: VerifyEmailRequest, db=Depends(get_db)):
     email = request.email.lower().strip()
-    
+
     result = await db.execute(select(AppUser).where(AppUser.email == email))
     user = result.scalar_one_or_none()
 
@@ -171,12 +182,11 @@ async def verify_email(request: VerifyEmailRequest, db=Depends(get_db)):
     if user.verification_code != request.code:
         raise HTTPException(status_code=400, detail="Invalid verification code")
 
-    # Check expiration (with timezone safety)
     if user.verification_code_created_at:
         created_at = user.verification_code_created_at
         if created_at.tzinfo is None:
             created_at = created_at.replace(tzinfo=timezone.utc)
-        
+
         elapsed = (datetime.now(timezone.utc) - created_at).total_seconds()
         if elapsed > 600:
             raise HTTPException(status_code=400, detail="Verification code expired. Request a new code.")
@@ -195,12 +205,12 @@ async def verify_email(request: VerifyEmailRequest, db=Depends(get_db)):
 
 @app.post("/resend-verification")
 async def resend_verification(
-    request: ResendCodeRequest, 
+    request: ResendCodeRequest,
     db=Depends(get_db),
     background_tasks: BackgroundTasks = BackgroundTasks()
 ):
     email = request.email.lower().strip()
-    
+
     result = await db.execute(select(AppUser).where(AppUser.email == email))
     user = result.scalar_one_or_none()
 
@@ -209,12 +219,11 @@ async def resend_verification(
     if user.is_verified:
         return {"message": "Email already verified!"}
 
-    # 60-second cooldown (with timezone safety)
     if user.verification_code_created_at:
         created_at = user.verification_code_created_at
         if created_at.tzinfo is None:
             created_at = created_at.replace(tzinfo=timezone.utc)
-        
+
         elapsed = (datetime.now(timezone.utc) - created_at).total_seconds()
         if elapsed < 60:
             raise HTTPException(
@@ -225,7 +234,7 @@ async def resend_verification(
     code = generate_verification_code()
     user.verification_code = code
     user.verification_code_created_at = datetime.now(timezone.utc)
-    
+
     try:
         await db.commit()
         background_tasks.add_task(send_verification_email, email, code)
@@ -273,22 +282,37 @@ async def device_login(device_data: DeviceLogin, db=Depends(get_db)):
             detail={"code": "EMAIL_NOT_VERIFIED", "email": db_user.email}
         )
 
-    # Find or create the device
+    now = datetime.now(timezone.utc)
+
+    # Find device by UUID (per-user)
     result = await db.execute(
         select(Device).where(
             Device.user_id == db_user.user_id,
-            Device.device_name == device_data.device_name
+            Device.device_uuid == device_data.device_uuid
         )
     )
     device = result.scalar_one_or_none()
 
     if not device:
+        # New device for this user
         device = Device(
             user_id=db_user.user_id,
-            device_name=device_data.device_name
+            device_uuid=device_data.device_uuid,
+            device_name=device_data.device_name,
+            platform=device_data.platform,
+            first_seen_at=now,
+            last_seen_at=now,
+            revoked=False
         )
         db.add(device)
         await db.flush()
+    else:
+        # Existing device — update friendly name, platform, and last_seen
+        device.device_name = device_data.device_name
+        if device_data.platform:
+            device.platform = device_data.platform
+        device.last_seen_at = now
+        device.revoked = False  # reactivating a previously revoked device
 
     # Create lease
     secret_part = generate_token()
@@ -296,7 +320,9 @@ async def device_login(device_data: DeviceLogin, db=Depends(get_db)):
         user_id=db_user.user_id,
         device_id=device.device_id,
         token_hash="temp",
-        expires_at=datetime.now(timezone.utc) + timedelta(hours=24)
+        issued_at=now,
+        expires_at=now + timedelta(hours=24),
+        revoked=False
     )
     db.add(lease)
     await db.commit()
@@ -308,7 +334,9 @@ async def device_login(device_data: DeviceLogin, db=Depends(get_db)):
     return {
         "message": "Device login successful",
         "token": plain_token,
-        "expires_at": lease.expires_at.isoformat()
+        "expires_at": lease.expires_at.isoformat(),
+        "device_uuid": device.device_uuid,
+        "device_name": device.device_name
     }
 
 
@@ -329,7 +357,15 @@ async def renew_lease(token_data: TokenData, db=Depends(get_db)):
     if lease.expires_at < datetime.now(timezone.utc):
         raise HTTPException(status_code=401, detail="Token expired")
 
-    lease.expires_at = datetime.now(timezone.utc) + timedelta(hours=24)
+    now = datetime.now(timezone.utc)
+    lease.expires_at = now + timedelta(hours=24)
+
+    # Also update the device's last_seen_at
+    result = await db.execute(select(Device).where(Device.device_id == lease.device_id))
+    device = result.scalar_one_or_none()
+    if device:
+        device.last_seen_at = now
+
     await db.commit()
 
     return {
@@ -353,6 +389,166 @@ async def revoke_device(token_data: TokenData, db=Depends(get_db)):
         raise HTTPException(status_code=401, detail="Invalid token")
 
     lease.revoked = True
+
+    # Also mark the device as revoked
+    result = await db.execute(select(Device).where(Device.device_id == lease.device_id))
+    device = result.scalar_one_or_none()
+    if device:
+        device.revoked = True
+
     await db.commit()
 
     return {"message": "Device successfully logged out and token revoked"}
+
+
+# =============================================================================
+# DEVICE MANAGEMENT
+# =============================================================================
+@app.get("/user/devices")
+async def get_user_devices(token_data: TokenData, db=Depends(get_db)):
+    """Get all devices for the authenticated user"""
+    try:
+        lease_id_str, secret_part = token_data.token.split(".", 1)
+        lease_id = int(lease_id_str)
+    except (ValueError, AttributeError):
+        raise HTTPException(status_code=401, detail="Invalid token format")
+
+    result = await db.execute(select(OfflineLease).where(OfflineLease.lease_id == lease_id))
+    lease = result.scalar_one_or_none()
+
+    if not lease or lease.revoked or not verify_token(secret_part, lease.token_hash):
+        raise HTTPException(status_code=401, detail="Invalid token")
+
+    if lease.expires_at < datetime.now(timezone.utc):
+        raise HTTPException(status_code=401, detail="Token expired")
+
+    result = await db.execute(
+        select(Device).where(Device.user_id == lease.user_id)
+    )
+    devices = result.scalars().all()
+
+    device_list = []
+    for device in devices:
+        # Most recent active lease for this device
+        result = await db.execute(
+            select(OfflineLease).where(
+                OfflineLease.device_id == device.device_id,
+                OfflineLease.revoked == False,
+                OfflineLease.expires_at > datetime.now(timezone.utc)
+            ).order_by(OfflineLease.expires_at.desc()).limit(1)
+        )
+        active_lease = result.scalar_one_or_none()
+
+        device_list.append({
+            "device_uuid": device.device_uuid,
+            "device_name": device.device_name,
+            "platform": device.platform,
+            "first_seen_at": device.first_seen_at.isoformat() if device.first_seen_at else None,
+            "last_seen_at": device.last_seen_at.isoformat() if device.last_seen_at else None,
+            "revoked": device.revoked,
+            "has_active_lease": active_lease is not None,
+            "lease_expires_at": active_lease.expires_at.isoformat() if active_lease else None
+        })
+
+    return {"devices": device_list}
+
+
+@app.post("/device/rename")
+async def rename_device(request: DeviceRename, token_data: TokenData, db=Depends(get_db)):
+    """Rename a device (user-friendly name only)"""
+    try:
+        lease_id_str, secret_part = token_data.token.split(".", 1)
+        lease_id = int(lease_id_str)
+    except (ValueError, AttributeError):
+        raise HTTPException(status_code=401, detail="Invalid token format")
+
+    result = await db.execute(select(OfflineLease).where(OfflineLease.lease_id == lease_id))
+    lease = result.scalar_one_or_none()
+
+    if not lease or lease.revoked or not verify_token(secret_part, lease.token_hash):
+        raise HTTPException(status_code=401, detail="Invalid token")
+
+    if lease.expires_at < datetime.now(timezone.utc):
+        raise HTTPException(status_code=401, detail="Token expired")
+
+    result = await db.execute(
+        select(Device).where(
+            Device.user_id == lease.user_id,
+            Device.device_uuid == request.device_uuid
+        )
+    )
+    device = result.scalar_one_or_none()
+
+    if not device:
+        raise HTTPException(status_code=404, detail="Device not found")
+
+    device.device_name = request.new_name
+    await db.commit()
+
+    return {"message": f"Device renamed to '{request.new_name}'"}
+
+
+@app.post("/device/revoke-by-uuid")
+async def revoke_device_by_uuid(request: DeviceRevokeByUUID, token_data: TokenData, db=Depends(get_db)):
+    """Revoke a specific device by UUID"""
+    try:
+        lease_id_str, secret_part = token_data.token.split(".", 1)
+        lease_id = int(lease_id_str)
+    except (ValueError, AttributeError):
+        raise HTTPException(status_code=401, detail="Invalid token format")
+
+    result = await db.execute(select(OfflineLease).where(OfflineLease.lease_id == lease_id))
+    lease = result.scalar_one_or_none()
+
+    if not lease or lease.revoked or not verify_token(secret_part, lease.token_hash):
+        raise HTTPException(status_code=401, detail="Invalid token")
+
+    if lease.expires_at < datetime.now(timezone.utc):
+        raise HTTPException(status_code=401, detail="Token expired")
+
+    result = await db.execute(
+        select(Device).where(
+            Device.user_id == lease.user_id,
+            Device.device_uuid == request.device_uuid
+        )
+    )
+    device = result.scalar_one_or_none()
+
+    if not device:
+        raise HTTPException(status_code=404, detail="Device not found")
+
+    # Revoke all leases for this device
+    result = await db.execute(
+        select(OfflineLease).where(OfflineLease.device_id == device.device_id)
+    )
+    device_leases = result.scalars().all()
+
+    for device_lease in device_leases:
+        device_lease.revoked = True
+
+    device.revoked = True
+    await db.commit()
+
+    return {"message": "Device has been revoked"}
+
+
+# =============================================================================
+# LEASE CLEANUP
+# =============================================================================
+@app.post("/admin/cleanup-leases")
+async def cleanup_leases(db=Depends(get_db)):
+    """Clean up old leases (call via cron job or manually)"""
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(days=7)
+
+    result = await db.execute(
+        delete(OfflineLease).where(OfflineLease.expires_at < cutoff)
+    )
+    deleted_count = result.rowcount
+
+    await db.commit()
+
+    return {
+        "message": f"Cleaned up {deleted_count} expired leases",
+        "deleted_count": deleted_count
+    }
