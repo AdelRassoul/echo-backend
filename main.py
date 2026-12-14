@@ -404,7 +404,7 @@ async def revoke_device(token_data: TokenData, db=Depends(get_db)):
 # =============================================================================
 # DEVICE MANAGEMENT
 # =============================================================================
-@app.get("/user/devices")
+@app.post("/user/devices")
 async def get_user_devices(token_data: TokenData, db=Depends(get_db)):
     """Get all devices for the authenticated user"""
     try:
