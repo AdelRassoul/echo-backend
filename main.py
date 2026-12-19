@@ -296,10 +296,19 @@ async def device_login(device_data: DeviceLogin, db=Depends(get_db)):
     device = result.scalar_one_or_none()
 
     if not device:
+        # Check if this UUID is already used by a DIFFERENT user.
+        # If so, generate a fresh UUID for this user to avoid a database UniqueViolation.
+        import uuid
+        result_check = await db.execute(select(Device).where(Device.device_uuid == device_data.device_uuid))
+        if result_check.scalar_one_or_none():
+            final_device_uuid = str(uuid.uuid4()) # Collision! Generate new one.
+        else:
+            final_device_uuid = device_data.device_uuid
+
         # New device for this user
         device = Device(
             user_id=db_user.user_id,
-            device_uuid=device_data.device_uuid,
+            device_uuid=final_device_uuid,
             device_name=device_data.device_name,
             platform=device_data.platform,
             first_seen_at=now,
@@ -309,7 +318,7 @@ async def device_login(device_data: DeviceLogin, db=Depends(get_db)):
         db.add(device)
         await db.flush()
     else:
-        # Existing device — update friendly name, platform, and last_seen
+        # Existing device for this user — update friendly name, platform, and last_seen
         device.device_name = device_data.device_name
         if device_data.platform:
             device.platform = device_data.platform

@@ -28,7 +28,6 @@ class Device(Base):
     first_seen_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
     last_seen_at = Column(DateTime(timezone=True), nullable=True)
     revoked = Column(Boolean, nullable=False, default=False)
-    __table_args__ = (UniqueConstraint('user_id', 'device_name', name='uq_device_user_name'),)
 
 class OfflineLease(Base):
     __tablename__ = "offline_lease"
