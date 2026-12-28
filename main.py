@@ -344,6 +344,7 @@ async def device_login(device_data: DeviceLogin, db=Depends(get_db)):
 
     return {
         "message": "Device login successful",
+        "user_id": db_user.user_id,
         "token": plain_token,
         "expires_at": lease.expires_at.isoformat(),
         "device_uuid": device.device_uuid,
