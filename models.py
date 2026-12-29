@@ -1,4 +1,4 @@
-from sqlalchemy import Column, BigInteger, Text, Boolean, DateTime, Integer, ForeignKey, UniqueConstraint
+from sqlalchemy import Column, Date, BigInteger, Text, Boolean, DateTime, Integer, ForeignKey, UniqueConstraint
 from sqlalchemy.orm import declarative_base
 from datetime import datetime
 
@@ -51,3 +51,10 @@ class Backup(Base):
     includes_library = Column(Boolean, nullable=False, default=True)
     app_schema_version = Column(Integer, nullable=False, default=1)
     created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
+
+class AiUsage(Base):
+    """How many AI requests each user made on each day (UTC). Never what they were about."""
+    __tablename__ = "ai_usage"
+    user_id = Column(BigInteger, ForeignKey("app_user.user_id", ondelete="CASCADE"), primary_key=True)
+    day = Column(Date, primary_key=True)
+    used = Column(Integer, nullable=False, default=0)

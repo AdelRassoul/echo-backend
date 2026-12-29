@@ -5,3 +5,4 @@ __pycache__/
 venv/
 test_*.py
 !test_backup.py
+!test_ai.py

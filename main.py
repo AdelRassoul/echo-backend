@@ -1,14 +1,16 @@
 from fastapi import FastAPI, HTTPException, Depends, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import select, delete
+from sqlalchemy import select, delete, text
 from pydantic import BaseModel, EmailStr
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 import secrets
 
+import ai
 import backup
-from database import get_db
+from database import engine, get_db
 from leases import lease_for
-from models import AppUser, Device, OfflineLease
+from models import AiUsage, AppUser, Device, OfflineLease
 from security import hash_password, verify_password, generate_token, hash_token
 from email_service import generate_verification_code, send_verification_email
 
@@ -16,7 +18,22 @@ from email_service import generate_verification_code, send_verification_email
 # =============================================================================
 # APP SETUP
 # =============================================================================
-app = FastAPI(title="Echo Cloud Backend")
+@asynccontextmanager
+async def lifespan(app):
+    """Adds the one table that came later, and closes the tables to Supabase's own public
+    address: only this server, which owns them, should read or write them."""
+    steps = [lambda c: c.run_sync(AiUsage.__table__.create, checkfirst=True)]
+    steps += [lambda c, t=t: c.execute(text(f"ALTER TABLE {t} ENABLE ROW LEVEL SECURITY")) for t in ("app_user", "device", "offline_lease", "backup", "ai_usage")]
+    for step in steps:
+        try:
+            async with engine.begin() as connection:
+                await step(connection)
+        except Exception as e:
+            print(f"Database preparation: {type(e).__name__}")
+    yield
+
+
+app = FastAPI(title="Echo Cloud Backend", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -31,6 +48,7 @@ app.add_middleware(
 
 
 app.include_router(backup.router)
+app.include_router(ai.router)
 
 # Wrong guesses for each email code. A 6-digit code is only safe if guessing is limited.
 MAX_CODE_GUESSES = 5
