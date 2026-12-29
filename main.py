@@ -3,13 +3,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import select, delete
 from pydantic import BaseModel, EmailStr
 from datetime import datetime, timedelta, timezone
+import secrets
 
-from database import AsyncSessionLocal
+import backup
+from database import get_db
+from leases import lease_for
 from models import AppUser, Device, OfflineLease
-from security import (
-    hash_password, verify_password,
-    generate_token, hash_token, verify_token
-)
+from security import hash_password, verify_password, generate_token, hash_token
 from email_service import generate_verification_code, send_verification_email
 
 
@@ -30,12 +30,11 @@ app.add_middleware(
 )
 
 
-# =============================================================================
-# HELPERS
-# =============================================================================
-async def get_db():
-    async with AsyncSessionLocal() as session:
-        yield session
+app.include_router(backup.router)
+
+# Wrong guesses for each email code. A 6-digit code is only safe if guessing is limited.
+MAX_CODE_GUESSES = 5
+wrong_guesses = {}
 
 
 # =============================================================================
@@ -181,7 +180,12 @@ async def verify_email(request: VerifyEmailRequest, db=Depends(get_db)):
     if user.is_verified:
         return {"message": "Email already verified!"}
 
-    if user.verification_code != request.code:
+    if not user.verification_code or not secrets.compare_digest(user.verification_code.encode(), request.code.encode()):
+        wrong_guesses[email] = wrong_guesses.get(email, 0) + 1
+        if user.verification_code and wrong_guesses[email] >= MAX_CODE_GUESSES:
+            user.verification_code = None   # this code is finished: a new one must be requested
+            await db.commit()
+            wrong_guesses.pop(email, None)
         raise HTTPException(status_code=400, detail="Invalid verification code")
 
     if user.verification_code_created_at:
@@ -198,6 +202,7 @@ async def verify_email(request: VerifyEmailRequest, db=Depends(get_db)):
         user.verification_code = None
         user.verification_code_created_at = None
         await db.commit()
+        wrong_guesses.pop(email, None)
     except Exception as e:
         await db.rollback()
         raise HTTPException(status_code=500, detail="Database error during verification.")
@@ -325,6 +330,9 @@ async def device_login(device_data: DeviceLogin, db=Depends(get_db)):
         device.last_seen_at = now
         device.revoked = False
 
+    # Old leases are of no use to anyone; clearing them here needs no open admin address.
+    await db.execute(delete(OfflineLease).where(OfflineLease.expires_at < now - timedelta(days=7)))
+
     # Create lease
     secret_part = generate_token()
     lease = OfflineLease(
@@ -354,20 +362,7 @@ async def device_login(device_data: DeviceLogin, db=Depends(get_db)):
 
 @app.post("/lease/renew")
 async def renew_lease(token_data: TokenData, db=Depends(get_db)):
-    try:
-        lease_id_str, secret_part = token_data.token.split(".", 1)
-        lease_id = int(lease_id_str)
-    except (ValueError, AttributeError):
-        raise HTTPException(status_code=401, detail="Invalid token format")
-
-    result = await db.execute(select(OfflineLease).where(OfflineLease.lease_id == lease_id))
-    lease = result.scalar_one_or_none()
-
-    if not lease or lease.revoked or not verify_token(secret_part, lease.token_hash):
-        raise HTTPException(status_code=401, detail="Invalid or revoked token")
-
-    if lease.expires_at < datetime.now(timezone.utc):
-        raise HTTPException(status_code=401, detail="Token expired")
+    lease = await lease_for(token_data.token, db)
 
     now = datetime.now(timezone.utc)
     lease.expires_at = now + timedelta(hours=24)
@@ -389,17 +384,7 @@ async def renew_lease(token_data: TokenData, db=Depends(get_db)):
 @app.post("/device/revoke")
 async def revoke_device(token_data: TokenData, db=Depends(get_db)):
     """Full logout - deletes the lease from database (for guest/shared devices)"""
-    try:
-        lease_id_str, secret_part = token_data.token.split(".", 1)
-        lease_id = int(lease_id_str)
-    except (ValueError, AttributeError):
-        raise HTTPException(status_code=401, detail="Invalid token format")
-
-    result = await db.execute(select(OfflineLease).where(OfflineLease.lease_id == lease_id))
-    lease = result.scalar_one_or_none()
-
-    if not lease or not verify_token(secret_part, lease.token_hash):
-        raise HTTPException(status_code=401, detail="Invalid token")
+    lease = await lease_for(token_data.token, db, allow_ended=True)
 
     # Actually DELETE the lease from the database
     await db.delete(lease)
@@ -414,20 +399,7 @@ async def revoke_device(token_data: TokenData, db=Depends(get_db)):
 @app.post("/user/devices")
 async def get_user_devices(token_data: TokenData, db=Depends(get_db)):
     """Get all devices for the authenticated user"""
-    try:
-        lease_id_str, secret_part = token_data.token.split(".", 1)
-        lease_id = int(lease_id_str)
-    except (ValueError, AttributeError):
-        raise HTTPException(status_code=401, detail="Invalid token format")
-
-    result = await db.execute(select(OfflineLease).where(OfflineLease.lease_id == lease_id))
-    lease = result.scalar_one_or_none()
-
-    if not lease or lease.revoked or not verify_token(secret_part, lease.token_hash):
-        raise HTTPException(status_code=401, detail="Invalid token")
-
-    if lease.expires_at < datetime.now(timezone.utc):
-        raise HTTPException(status_code=401, detail="Token expired")
+    lease = await lease_for(token_data.token, db)
 
     result = await db.execute(
         select(Device).where(Device.user_id == lease.user_id)
@@ -463,22 +435,7 @@ async def get_user_devices(token_data: TokenData, db=Depends(get_db)):
 @app.post("/device/rename")
 async def rename_device(request: DeviceRename, db=Depends(get_db)):
     """Rename a device (user-friendly name only)"""
-    token_data = TokenData(token=request.token)
-    
-    try:
-        lease_id_str, secret_part = token_data.token.split(".", 1)
-        lease_id = int(lease_id_str)
-    except (ValueError, AttributeError):
-        raise HTTPException(status_code=401, detail="Invalid token format")
-
-    result = await db.execute(select(OfflineLease).where(OfflineLease.lease_id == lease_id))
-    lease = result.scalar_one_or_none()
-
-    if not lease or lease.revoked or not verify_token(secret_part, lease.token_hash):
-        raise HTTPException(status_code=401, detail="Invalid token")
-
-    if lease.expires_at < datetime.now(timezone.utc):
-        raise HTTPException(status_code=401, detail="Token expired")
+    lease = await lease_for(request.token, db)
 
     result = await db.execute(
         select(Device).where(
@@ -500,22 +457,7 @@ async def rename_device(request: DeviceRename, db=Depends(get_db)):
 @app.post("/device/revoke-by-uuid")
 async def revoke_device_by_uuid(request: DeviceRevokeByUUID, db=Depends(get_db)):
     """Revoke a specific device by UUID - deletes all leases for that device"""
-    token_data = TokenData(token=request.token)
-    
-    try:
-        lease_id_str, secret_part = token_data.token.split(".", 1)
-        lease_id = int(lease_id_str)
-    except (ValueError, AttributeError):
-        raise HTTPException(status_code=401, detail="Invalid token format")
-
-    result = await db.execute(select(OfflineLease).where(OfflineLease.lease_id == lease_id))
-    lease = result.scalar_one_or_none()
-
-    if not lease or not verify_token(secret_part, lease.token_hash):
-        raise HTTPException(status_code=401, detail="Invalid token")
-
-    if lease.expires_at < datetime.now(timezone.utc):
-        raise HTTPException(status_code=401, detail="Token expired")
+    lease = await lease_for(request.token, db)
 
     result = await db.execute(
         select(Device).where(
@@ -541,25 +483,3 @@ async def revoke_device_by_uuid(request: DeviceRevokeByUUID, db=Depends(get_db))
     await db.commit()
 
     return {"message": "Device revoked and all leases deleted"}
-
-
-# =============================================================================
-# LEASE CLEANUP
-# =============================================================================
-@app.post("/admin/cleanup-leases")
-async def cleanup_leases(db=Depends(get_db)):
-    """Clean up old leases (call via cron job or manually)"""
-    now = datetime.now(timezone.utc)
-    cutoff = now - timedelta(days=7)
-
-    result = await db.execute(
-        delete(OfflineLease).where(OfflineLease.expires_at < cutoff)
-    )
-    deleted_count = result.rowcount
-
-    await db.commit()
-
-    return {
-        "message": f"Cleaned up {deleted_count} expired leases",
-        "deleted_count": deleted_count
-    }
