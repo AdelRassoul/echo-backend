@@ -6,6 +6,9 @@ Works with any service that speaks the common "chat completions" format. Set in 
     AI_MODEL      default: gemini-3.5-flash-lite
     AI_DAILY_LIMIT / AI_DAILY_TOTAL   requests a day for one user / for everyone
 
+A writer can use their own key instead. It arrives with each request, is used for it, and is
+never stored or logged here; those requests do not count against the daily limit.
+
 What the writer sends is passed on and forgotten: it is not stored or logged here.
 The model may only write or suggest. Passages and books always come from a real source.
 """
@@ -20,6 +23,7 @@ from datetime import datetime, timezone
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
+from typing import Literal
 from sqlalchemy import func, select, text
 
 from database import get_db
@@ -29,6 +33,11 @@ from models import AiUsage
 router = APIRouter(prefix="/ai")
 
 GEMINI = "https://generativelanguage.googleapis.com/v1beta/openai"
+# Where a writer's own key may be sent. A fixed list, so no address can be passed in.
+SERVICES = {"gemini": GEMINI, "openai": "https://api.openai.com/v1", "groq": "https://api.groq.com/openai/v1", "openrouter": "https://openrouter.ai/api/v1"}
+Service = Literal["gemini", "openai", "groq", "openrouter"]
+KEY = Field(min_length=10, max_length=300, pattern=r"^[\x21-\x7e]+$")
+NOT_WRITERS = re.compile(r"embed|image|imagen|tts|audio|whisper|veo|lyria|vision-only|moderation|guard|rerank|dall-e|sora|realtime|transcribe|live|robotics|computer-use|aqa", re.I)
 AGENT = "EchoWriter/1.0 (https://echo-mu-beryl.vercel.app; student project)"
 _transport = None   # tests put stand-ins here
 
@@ -88,12 +97,12 @@ def read_json(answer):
         return None
 
 
-async def ask_model(request, creative=0.8):
-    key = os.getenv("AI_API_KEY", "").strip()
+async def ask_model(request, own=None, creative=0.8):
+    key = own.key if own else os.getenv("AI_API_KEY", "").strip()
     if not key:
         fail(503, "AI_NOT_CONFIGURED")
-    url = (os.getenv("AI_BASE_URL", "").strip() or GEMINI).rstrip("/") + "/chat/completions"
-    body = {"model": os.getenv("AI_MODEL", "").strip() or "gemini-3.5-flash-lite", "temperature": creative,
+    url = (SERVICES[own.service] if own else os.getenv("AI_BASE_URL", "").strip() or GEMINI).rstrip("/") + "/chat/completions"
+    body = {"model": own.model if own else os.getenv("AI_MODEL", "").strip() or "gemini-3.5-flash-lite", "temperature": creative,
             "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": request}], "response_format": {"type": "json_object"}}
     async with httpx.AsyncClient(timeout=50, transport=_transport) as client:
         for attempt in range(2):
@@ -103,13 +112,13 @@ async def ask_model(request, creative=0.8):
                 print(f"AI service unreachable: {type(e).__name__}")
                 fail(502, "AI_UNAVAILABLE")
             if r.status_code == 429:
-                fail(429, "AI_BUSY")
+                fail(429, "AI_OWN_LIMIT" if own else "AI_BUSY")
             if r.status_code == 400 and "response_format" in body:
                 del body["response_format"]   # not every service knows this option
                 continue
             if r.status_code >= 400:
                 print(f"AI service error {r.status_code}")   # its text can repeat the writer's words, so it is not logged
-                fail(502, "AI_UNAVAILABLE")
+                fail(502, "AI_OWN_REJECTED" if own and r.status_code < 500 else "AI_UNAVAILABLE")
             try:
                 found = read_json(r.json()["choices"][0]["message"]["content"] or "")
             except (ValueError, KeyError, IndexError, TypeError):
@@ -133,14 +142,36 @@ def strings(found, key, most, longest):
 
 # ---------- requests ----------
 
+class OwnKey(BaseModel):
+    service: Service
+    key: str = KEY
+    model: str = Field(pattern=r"^[\w./:@-]{1,120}$")
+
+
 class TextBody(BaseModel):
     token: str
+    own: OwnKey | None = None
     text: str = Field(min_length=1, max_length=4000)
+    kind: Literal["رواية", "سيناريو ومسرح", "شعر", "مقال", "خبر صحفي", "مدونة", "سيرة ومذكرات", "نص ديني"] | None = None   # from the writer's own classifier
+
+
+# What each type asks of a suggestion. Types without a rule are only named.
+KIND_RULES = {
+    "شعر": "التزم الشعر: سطر لكل بيت أو شطر، مع مراعاة الوزن والقافية قدر الإمكان، ولا تحوّله إلى نثر.",
+    "سيناريو ومسرح": "حافظ على شكل الحوار: اسم الشخصية ثم كلامها، والإرشادات بين قوسين.",
+    "رواية": "حافظ على صوت الراوي وزمن السرد.",
+    "نص ديني": "حافظ على وقار الأسلوب، ولا تغيّر آية أو حديثًا، ولا تضف حكمًا أو نسبة.",
+}
+
+
+def about_kind(kind):
+    return f"\nالنص {kind} بحسب مصنّف الكاتب. {KIND_RULES.get(kind, '')}" if kind else ""
 
 
 class ProfileBody(BaseModel):
     """A summary of the project, worked out on the writer's computer. No text of theirs."""
     token: str
+    own: OwnKey | None = None
     kinds: list[str] = Field(default=[], max_length=8)
     topics: list[str] = Field(default=[], max_length=12)
     words_per_sentence: float | None = None
@@ -151,6 +182,8 @@ async def spend(body, db, work):
     user_id = (await lease_for(body.token, db)).user_id
     if isinstance(body, TextBody) and not body.text.strip():
         fail(400, "AI_EMPTY")
+    if body.own:
+        return await work()
     left = await take_one(db, user_id)
     try:
         return {**await work(), "left_today": left}
@@ -166,12 +199,36 @@ async def status(body: dict, db=Depends(get_db)):
     return {"ready": bool(os.getenv("AI_API_KEY", "").strip()), "left_today": max(0, limits()[0] - used), "limit": limits()[0]}
 
 
+class ModelsBody(BaseModel):
+    token: str
+    service: Service
+    key: str = KEY
+
+
+@router.post("/models")
+async def models(body: ModelsBody, db=Depends(get_db)):
+    """What this key can use, which also shows whether the key works. Only its own service is asked."""
+    await lease_for(body.token, db)
+    try:
+        async with httpx.AsyncClient(timeout=20, transport=_transport) as client:
+            r = await client.get(SERVICES[body.service] + "/models", headers={"Authorization": f"Bearer {body.key}"})
+    except httpx.HTTPError:
+        fail(502, "AI_UNAVAILABLE")
+    if r.status_code >= 400:
+        fail(502, "AI_UNAVAILABLE" if r.status_code >= 500 else "AI_OWN_REJECTED")
+    try:
+        ids = [m["id"].removeprefix("models/") for m in r.json()["data"]]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        fail(502, "AI_UNAVAILABLE")
+    return {"models": sorted({i for i in ids if re.fullmatch(r"[\w./:@-]{1,120}", i) and not NOT_WRITERS.search(i)})[:400]}
+
+
 @router.post("/rephrase")
 async def rephrase(body: TextBody, db=Depends(get_db)):
     async def work():
         found = await ask_model(
-            f"أعد صياغة هذا النص بثلاث طرق مختلفة بوضوح: الأولى أبسط، والثانية أكثر تصويرًا، والثالثة أشد إيجازًا. حافظ على المعنى والوقائع والأسماء.\n{quoted(body.text)}\n"
-            'الشكل: {"options": ["...", "...", "..."]}')
+            f"أعد صياغة هذا النص بثلاث طرق مختلفة بوضوح: الأولى أبسط، والثانية أكثر تصويرًا، والثالثة أشد إيجازًا. حافظ على المعنى والوقائع والأسماء.{about_kind(body.kind)}\n{quoted(body.text)}\n"
+            'الشكل: {"options": ["...", "...", "..."]}', body.own)
         return {"options": strings(found, "options", 3, 6000)}
     return await spend(body, db, work)
 
@@ -180,8 +237,8 @@ async def rephrase(body: TextBody, db=Depends(get_db)):
 async def carry_on(body: TextBody, db=Depends(get_db)):
     async def work():
         found = await ask_model(
-            f"أكمل من حيث توقف هذا النص، باقتراحين مختلفين في الاتجاه، كل منهما من جملتين إلى أربع. لا تكرر النص، ولا تختم القصة.\n{quoted(body.text)}\n"
-            'الشكل: {"options": ["...", "..."]}')
+            f"أكمل من حيث توقف هذا النص، باقتراحين مختلفين في الاتجاه، كل منهما من جملتين إلى أربع. لا تكرر النص، ولا تختم القصة.{about_kind(body.kind)}\n{quoted(body.text)}\n"
+            'الشكل: {"options": ["...", "..."]}', body.own)
         return {"options": strings(found, "options", 2, 3000)}
     return await spend(body, db, work)
 
@@ -190,8 +247,8 @@ async def carry_on(body: TextBody, db=Depends(get_db)):
 async def inspire(body: TextBody, db=Depends(get_db)):
     async def work():
         found = await ask_model(
-            f"اقترح أربع أفكار تساعد الكاتب على المتابعة: أسئلة أو منعطفات أو تفاصيل حسية تخص هذا النص بعينه. كل فكرة جملة أو جملتان. لا تكتب النص بدلًا منه.\n{quoted(body.text)}\n"
-            'الشكل: {"ideas": ["...", "...", "...", "..."]}')
+            f"اقترح أربع أفكار تساعد الكاتب على المتابعة: أسئلة أو منعطفات أو تفاصيل حسية تخص هذا النص بعينه. كل فكرة جملة أو جملتان. لا تكتب النص بدلًا منه.{about_kind(body.kind)}\n{quoted(body.text)}\n"
+            'الشكل: {"ideas": ["...", "...", "...", "..."]}', body.own)
         return {"ideas": strings(found, "ideas", 4, 600)}
     return await spend(body, db, work)
 
@@ -256,8 +313,8 @@ async def find_passages(client, site, base, query):
 async def snippets(body: TextBody, db=Depends(get_db)):
     async def work():
         found = await ask_model(
-            f"اقرأ هذا النص، ثم اكتب عبارتي بحث عربيتين، كل منهما من كلمتين إلى أربع، للعثور على مقاطع أدبية أو معرفية قريبة من موضوعه. لا تستعمل أسماء شخصيات النص.\n{quoted(body.text)}\n"
-            'الشكل: {"queries": ["...", "..."]}', creative=0.3)
+            f"اقرأ هذا النص، ثم اكتب عبارتي بحث عربيتين، كل منهما من كلمتين إلى أربع، للعثور على مقاطع أدبية أو معرفية قريبة من موضوعه. لا تستعمل أسماء شخصيات النص.{about_kind(body.kind)}\n{quoted(body.text)}\n"
+            'الشكل: {"queries": ["...", "..."]}', own=body.own, creative=0.3)
         queries = strings(found, "queries", 2, 80)
         async with httpx.AsyncClient(timeout=15, transport=_transport, follow_redirects=True) as client:
             groups = await asyncio.gather(*(find_passages(client, site, base, q) for q in queries for site, base in SITES.items()))
@@ -314,7 +371,7 @@ async def books(body: ProfileBody, db=Depends(get_db)):
         found = await ask_model(
             f"هذا ملخص مشروع كتابة عربي، وليس نصه:\n{quoted(about)}\nاقترح عشرة كتب حقيقية منشورة بالعربية أو مترجمة إليها، قد تلهم كاتبه. اكتب العنوان والمؤلف كما على الغلاف."
             f" لا تقترح ما يلي: {json.dumps([s[:120] for s in body.skip], ensure_ascii=False)}\n"
-            'لا تذكر كتابًا لست متأكدًا من وجوده. الشكل: {"books": [{"title": "...", "author": "...", "why": "جملة واحدة تربطه بالمشروع"}]}', creative=0.6)
+            'لا تذكر كتابًا لست متأكدًا من وجوده. الشكل: {"books": [{"title": "...", "author": "...", "why": "جملة واحدة تربطه بالمشروع"}]}', own=body.own, creative=0.6)
         skip, ideas = {fold(s).strip() for s in body.skip}, []
         for b in found.get("books") if isinstance(found.get("books"), list) else []:
             if isinstance(b, dict) and all(isinstance(b.get(k), str) and b[k].strip() for k in ("title", "author")) and fold(b["title"]).strip() not in skip:
