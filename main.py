@@ -1,16 +1,17 @@
 from fastapi import FastAPI, HTTPException, Depends, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import select, delete, text
+from sqlalchemy import select, delete, text, update
 from pydantic import BaseModel, EmailStr
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 import secrets
+import uuid
 
 import ai
 import backup
 from database import engine, get_db
 from leases import lease_for
-from models import AiUsage, AppUser, Device, OfflineLease
+from models import AiUsage, AppUser, Backup, Device, OfflineLease
 from security import hash_password, verify_password, generate_token, hash_token
 from email_service import generate_verification_code, send_verification_email
 
@@ -293,6 +294,23 @@ async def login(user: UserLogin, db=Depends(get_db)):
 # =============================================================================
 # DEVICE LOGIN / LEASE / REVOKE
 # =============================================================================
+async def merge_copies(db, device, now):
+    """An earlier version registered the same browser again at every login. Entries with the same
+    name and platform that no longer have access are folded into this one."""
+    active = select(OfflineLease.device_id).where(OfflineLease.revoked == False, OfflineLease.expires_at > now)
+    copies = (await db.execute(select(Device).where(
+        Device.user_id == device.user_id, Device.device_id != device.device_id,
+        Device.device_name == device.device_name, Device.platform.is_not_distinct_from(device.platform),
+        Device.device_id.not_in(active)))).scalars().all()
+    if not copies:
+        return
+    ids = [c.device_id for c in copies]
+    device.first_seen_at = min([device.first_seen_at, *(c.first_seen_at for c in copies)])
+    await db.execute(update(Backup).where(Backup.device_id.in_(ids)).values(device_id=device.device_id))
+    await db.execute(delete(OfflineLease).where(OfflineLease.device_id.in_(ids)))
+    await db.execute(delete(Device).where(Device.device_id.in_(ids)))
+
+
 @app.post("/device/login")
 async def device_login(device_data: DeviceLogin, db=Depends(get_db)):
     result = await db.execute(select(AppUser).where(AppUser.username == device_data.username))
@@ -309,24 +327,20 @@ async def device_login(device_data: DeviceLogin, db=Depends(get_db)):
 
     now = datetime.now(timezone.utc)
 
-    # Find device by UUID (per-user)
+    # One browser keeps one ID. When another account already registered it, this account gets
+    # its own ID made from it, always the same one, so the browser is recognised next time too.
+    own_uuid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"echo:{db_user.user_id}:{device_data.device_uuid}"))
     result = await db.execute(
         select(Device).where(
             Device.user_id == db_user.user_id,
-            Device.device_uuid == device_data.device_uuid
-        )
+            Device.device_uuid.in_([device_data.device_uuid, own_uuid])
+        ).order_by(Device.last_seen_at.desc()).limit(1)
     )
     device = result.scalar_one_or_none()
 
     if not device:
-        # Check if this UUID is already used by a DIFFERENT user.
-        # If so, generate a fresh UUID for this user to avoid a database UniqueViolation.
-        import uuid
-        result_check = await db.execute(select(Device).where(Device.device_uuid == device_data.device_uuid))
-        if result_check.scalar_one_or_none():
-            final_device_uuid = str(uuid.uuid4()) # Collision! Generate new one.
-        else:
-            final_device_uuid = device_data.device_uuid
+        taken = (await db.execute(select(Device).where(Device.device_uuid == device_data.device_uuid))).scalar_one_or_none()
+        final_device_uuid = own_uuid if taken else device_data.device_uuid
 
         # New device for this user
         device = Device(
@@ -347,6 +361,8 @@ async def device_login(device_data: DeviceLogin, db=Depends(get_db)):
             device.platform = device_data.platform
         device.last_seen_at = now
         device.revoked = False
+
+    await merge_copies(db, device, now)
 
     # Old leases are of no use to anyone; clearing them here needs no open admin address.
     await db.execute(delete(OfflineLease).where(OfflineLease.expires_at < now - timedelta(days=7)))
@@ -420,7 +436,7 @@ async def get_user_devices(token_data: TokenData, db=Depends(get_db)):
     lease = await lease_for(token_data.token, db)
 
     result = await db.execute(
-        select(Device).where(Device.user_id == lease.user_id)
+        select(Device).where(Device.user_id == lease.user_id, Device.revoked == False).order_by(Device.last_seen_at.desc())
     )
     devices = result.scalars().all()
 
@@ -442,6 +458,7 @@ async def get_user_devices(token_data: TokenData, db=Depends(get_db)):
             "platform": device.platform,
             "first_seen_at": device.first_seen_at.isoformat() if device.first_seen_at else None,
             "last_seen_at": device.last_seen_at.isoformat() if device.last_seen_at else None,
+            "current": device.device_id == lease.device_id,
             "revoked": device.revoked,
             "has_active_lease": active_lease is not None,
             "lease_expires_at": active_lease.expires_at.isoformat() if active_lease else None
@@ -501,3 +518,16 @@ async def revoke_device_by_uuid(request: DeviceRevokeByUUID, db=Depends(get_db))
     await db.commit()
 
     return {"message": "Device revoked and all leases deleted"}
+
+
+@app.post("/device/keep-only-this")
+async def keep_only_this_device(token_data: TokenData, db=Depends(get_db)):
+    """Signs out every other device and takes it off the list. Backups stay."""
+    lease = await lease_for(token_data.token, db)
+    others = select(Device.device_id).where(Device.user_id == lease.user_id, Device.device_id != lease.device_id)
+    removed = len((await db.execute(others)).all())
+    await db.execute(delete(OfflineLease).where(OfflineLease.user_id == lease.user_id, OfflineLease.device_id != lease.device_id))
+    await db.execute(update(Backup).where(Backup.device_id.in_(others)).values(device_id=None))
+    await db.execute(delete(Device).where(Device.user_id == lease.user_id, Device.device_id != lease.device_id))
+    await db.commit()
+    return {"removed": removed}
