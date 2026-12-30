@@ -34,8 +34,15 @@ router = APIRouter(prefix="/ai")
 
 GEMINI = "https://generativelanguage.googleapis.com/v1beta/openai"
 # Where a writer's own key may be sent. A fixed list, so no address can be passed in.
-SERVICES = {"gemini": GEMINI, "openai": "https://api.openai.com/v1", "groq": "https://api.groq.com/openai/v1", "openrouter": "https://openrouter.ai/api/v1"}
-Service = Literal["gemini", "openai", "groq", "openrouter"]
+SERVICES = {"gemini": GEMINI, "openai": "https://api.openai.com/v1", "groq": "https://api.groq.com/openai/v1", "openrouter": "https://openrouter.ai/api/v1", "claude": "https://api.anthropic.com/v1"}
+Service = Literal["gemini", "openai", "groq", "openrouter", "claude"]
+
+
+def key_headers(service, key):
+    """Claude's API has headers of its own; the others share one format."""
+    return {"x-api-key": key, "anthropic-version": "2023-06-01"} if service == "claude" else {"Authorization": f"Bearer {key}"}
+
+
 KEY = Field(min_length=10, max_length=300, pattern=r"^[\x21-\x7e]+$")
 NOT_WRITERS = re.compile(r"embed|image|imagen|tts|audio|whisper|veo|lyria|vision-only|moderation|guard|rerank|dall-e|sora|realtime|transcribe|live|robotics|computer-use|aqa", re.I)
 AGENT = "EchoWriter/1.0 (https://echo-mu-beryl.vercel.app; student project)"
@@ -110,18 +117,24 @@ async def ask_model(request, own=None, creative=0.8):
     key = own.key if own else os.getenv("AI_API_KEY", "").strip()
     if not key:
         fail(503, "AI_NOT_CONFIGURED")
+    claude = bool(own) and own.service == "claude"
     url = (SERVICES[own.service] if own else os.getenv("AI_BASE_URL", "").strip() or GEMINI).rstrip("/") + "/chat/completions"
     body = {"model": own.model if own else os.getenv("AI_MODEL", "").strip() or "gemini-3.5-flash-lite", "temperature": creative,
             "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": request}], "response_format": {"type": "json_object"}}
+    if claude:
+        url = SERVICES["claude"] + "/messages"
+        body = {"model": own.model, "max_tokens": 8000, "system": SYSTEM, "messages": [{"role": "user", "content": request}]}
     async with httpx.AsyncClient(timeout=50, transport=_transport) as client:
         for attempt in range(2):
             try:
-                r = await client.post(url, json=body, headers={"Authorization": f"Bearer {key}"})
+                r = await client.post(url, json=body, headers=key_headers(own.service if own else None, key))
             except httpx.HTTPError as e:
                 print(f"AI service unreachable: {type(e).__name__}")
                 fail(502, "AI_UNAVAILABLE")
             if own:
                 own._left = left_in(own.service, r.headers) or own._left
+            if own and (r.status_code == 402 or (r.status_code in (400, 429) and re.search("credit balance|usage limits", r.text))):
+                fail(402, "AI_OWN_CREDIT")
             if r.status_code == 429:
                 fail(429, "AI_OWN_LIMIT" if own else "AI_BUSY")
             if r.status_code == 400 and "response_format" in body:
@@ -131,7 +144,8 @@ async def ask_model(request, own=None, creative=0.8):
                 print(f"AI service error {r.status_code}")   # its text can repeat the writer's words, so it is not logged
                 fail(502, "AI_OWN_REJECTED" if own and r.status_code < 500 else "AI_UNAVAILABLE")
             try:
-                found = read_json(r.json()["choices"][0]["message"]["content"] or "")
+                said = r.json()
+                found = read_json("".join(b["text"] for b in said["content"] if b.get("type") == "text") if claude else said["choices"][0]["message"]["content"] or "")
             except (ValueError, KeyError, IndexError, TypeError):
                 found = None
             if found is not None:
@@ -285,7 +299,7 @@ async def models(body: ModelsBody, db=Depends(get_db)):
     await lease_for(body.token, db)
     try:
         async with httpx.AsyncClient(timeout=20, transport=_transport) as client:
-            r = await client.get(SERVICES[body.service] + "/models", headers={"Authorization": f"Bearer {body.key}"})
+            r = await client.get(SERVICES[body.service] + "/models", params={"limit": 100} if body.service == "claude" else None, headers=key_headers(body.service, body.key))
     except httpx.HTTPError:
         fail(502, "AI_UNAVAILABLE")
     if r.status_code >= 400:

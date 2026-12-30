@@ -31,6 +31,14 @@ PAGE = "== باب ==\nقصير\n" + "حكاية لا صلة لها بالبحث�
 
 def outside(request):
     host, q = request.url.host, dict(request.url.params)
+    if host == "api.anthropic.com":
+        if request.headers.get("x-api-key") != "own-key-123456" or "authorization" in request.headers or not request.headers.get("anthropic-version"):
+            return httpx.Response(401, json={"type": "error"})
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"type": "model", "id": "claude-haiku-5-5"}]})
+        asked.append((request, json.loads(request.content)))
+        reply = answer["now"]
+        return reply if isinstance(reply, httpx.Response) else httpx.Response(200, json={"content": [{"type": "thinking", "thinking": "{"}, {"type": "text", "text": json.dumps(reply)}]})
     if request.url.path.endswith("/models"):
         return httpx.Response(200, json={"data": [{"id": "models/gemini-x"}, {"id": "text-embedding-1"}, {"id": "b/writer:free"}]}) if request.headers["authorization"] == "Bearer own-key-123456" else httpx.Response(400, json={"error": "bad"})
     if request.url.path.endswith("/key"):
@@ -208,6 +216,15 @@ async def run():
             assert (await post("/ai/rephrase", status, token=a, text="x", own=own))["detail"] == {"code": code}
         assert (await post("/ai/models", token=a, service="gemini", key="own-key-123456"))["models"] == ["b/writer:free", "gemini-x"]
         assert (await post("/ai/models", 502, token=a, service="openai", key="wrong-key-0000"))["detail"]["code"] == "AI_OWN_REJECTED"
+        claude = {"service": "claude", "key": "own-key-123456", "model": "claude-haiku-5-5"}
+        answer["now"] = {"options": ["من كلود"]}
+        assert await post("/ai/rephrase", token=a, text="x", own=claude) == {"options": ["من كلود"]}
+        request, body = asked[-1]
+        assert str(request.url) == "https://api.anthropic.com/v1/messages" and set(body) == {"model", "max_tokens", "system", "messages"} and [m["role"] for m in body["messages"]] == ["user"]
+        assert (await post("/ai/models", token=a, service="claude", key="own-key-123456"))["models"] == ["claude-haiku-5-5"]
+        assert (await post("/ai/models", 502, token=a, service="claude", key="wrong-key-0000"))["detail"]["code"] == "AI_OWN_REJECTED"
+        answer["now"] = httpx.Response(400, json={"type": "error", "error": {"type": "invalid_request_error", "message": "Your credit balance is too low"}})
+        assert (await post("/ai/rephrase", 402, token=a, text="x", own=claude))["detail"] == {"code": "AI_OWN_CREDIT"}
         for bad in ({"service": "http://evil"}, {"key": "a\r\nHost: x-------"}, {"model": "x y"}):
             await post("/ai/rephrase", 422, token=a, text="x", own={**own, **bad})
         await post("/ai/models", 401, token="1.x", service="groq", key="own-key-123456")
