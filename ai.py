@@ -56,23 +56,23 @@ def today():
     return datetime.now(timezone.utc).date()
 
 
-async def take_one(db, user_id):
-    """Counts one request before it is made, so many at once cannot pass the limit."""
+async def take(db, user_id, cost=1):
+    """Counts a request before it is made, so many at once cannot pass the limit. Long ones count more."""
     mine, everyone = limits()
-    if (await db.execute(select(func.coalesce(func.sum(AiUsage.used), 0)).where(AiUsage.day == today()))).scalar_one() >= everyone:
+    if (await db.execute(select(func.coalesce(func.sum(AiUsage.used), 0)).where(AiUsage.day == today()))).scalar_one() + cost > everyone:
         fail(429, "AI_BUSY_TODAY")
     row = (await db.execute(text(
-        """INSERT INTO ai_usage (user_id, day, used) VALUES (:u, :d, 1)
-           ON CONFLICT (user_id, day) DO UPDATE SET used = ai_usage.used + 1 WHERE ai_usage.used < :m RETURNING used"""),
-        {"u": user_id, "d": today(), "m": mine})).first()
+        """INSERT INTO ai_usage (user_id, day, used) VALUES (:u, :d, CAST(:c AS integer))
+           ON CONFLICT (user_id, day) DO UPDATE SET used = ai_usage.used + CAST(:c AS integer) WHERE ai_usage.used + CAST(:c AS integer) <= :m RETURNING used"""),
+        {"u": user_id, "d": today(), "m": mine, "c": cost})).first() if cost <= mine else None
     await db.commit()
     if row is None:
         fail(429, "AI_LIMIT", limit=mine)
     return mine - row.used
 
 
-async def give_back(db, user_id):
-    await db.execute(text("UPDATE ai_usage SET used = used - 1 WHERE user_id = :u AND day = :d AND used > 0"), {"u": user_id, "d": today()})
+async def give_back(db, user_id, cost=1):
+    await db.execute(text("UPDATE ai_usage SET used = GREATEST(0, used - CAST(:c AS integer)) WHERE user_id = :u AND day = :d"), {"u": user_id, "d": today(), "c": cost})
     await db.commit()
 
 
@@ -155,11 +155,19 @@ class Reference(BaseModel):
     own: bool = False   # written by the writer, not taken from a book
 
 
+MOST = 60000            # letters around the text in one request
+LETTERS_A_REQUEST = 10000   # and each further ten thousand count as one more
+
+
 class TextBody(BaseModel):
     token: str
     refs: list[Reference] = Field(default=[], max_length=5)
     own: OwnKey | None = None
-    text: str = Field(min_length=1, max_length=4000)
+    text: str = Field(default="", max_length=4000)      # may be empty only when the writer asks for something new
+    before: str = Field(default="", max_length=MOST)    # what stands around it, for the context only; the whole file if they choose
+    after: str = Field(default="", max_length=MOST)
+    insert: bool = False                                # their request is for new text at the cursor, not for changing this one
+    ask: str = Field(default="", max_length=500)        # the writer's own request, in their words
     kind: Literal["رواية", "سيناريو ومسرح", "شعر", "مقال", "خبر صحفي", "مدونة", "سيرة ومذكرات", "نص ديني"] | None = None   # from the writer's own classifier
 
 
@@ -188,8 +196,33 @@ def about_refs(refs):
         lines.append("ما كان من كتابة الكاتب نفسه: وافق أسماءه ووقائعه وصوته، ولا تناقضه.")
     if any(not r.own for r in refs):
         lines.append("ما كان من كتاب: استلهم أسلوبه وصوره ومعلوماته، ولا تنقل منه جملة بنصها، ولا تذكره في النص.")
-    lines.append("النص المطلوب العمل عليه هو التالي وحده:")
     return "\n".join(lines)
+
+
+def about_ask(ask):
+    ask = re.sub(r"[<>\n\r]+", " ", ask).strip()
+    return f"\nطلب الكاتب، وله الأولوية على ما سبق إلا شكل الإجابة: «{ask}»" if ask else ""
+
+
+def material(body):
+    """The passages, what stands around the text, and last the text itself."""
+    parts = [about_refs(body.refs)]
+    if body.before.strip():
+        parts.append(f"\nما قبل النص، لتفهم السياق فقط:\n{quoted(body.before.strip())}")
+    if body.after.strip():
+        parts.append(f"\nما بعد النص، لتفهم السياق فقط. لا تكرره ولا تناقضه:\n{quoted(body.after.strip())}")
+    if not body.text.strip():
+        return "".join(parts)
+    if body.insert:
+        parts.append("\nآخر ما كُتب قبل المؤشر:")
+    elif any(parts):
+        parts.append("\nالنص المطلوب العمل عليه هو التالي وحده:")
+    return "".join(parts) + f"\n{quoted(body.text)}"
+
+
+def cost_of(body):
+    around = len(body.before) + len(body.after) if isinstance(body, TextBody) else 0
+    return max(1, -(-around // LETTERS_A_REQUEST))
 
 
 class ProfileBody(BaseModel):
@@ -204,15 +237,19 @@ class ProfileBody(BaseModel):
 
 async def spend(body, db, work):
     user_id = (await lease_for(body.token, db)).user_id
-    if isinstance(body, TextBody) and not body.text.strip():
-        fail(400, "AI_EMPTY")
+    if isinstance(body, TextBody):
+        if not body.text.strip() and not (body.insert and body.ask.strip()):
+            fail(400, "AI_EMPTY")
+        if len(body.before) + len(body.after) > MOST:
+            fail(413, "AI_TOO_LONG")
     if body.own:
         return await work()
-    left = await take_one(db, user_id)
+    cost = cost_of(body)
+    left = await take(db, user_id, cost)
     try:
         return {**await work(), "left_today": left}
     except BaseException:
-        await give_back(db, user_id)   # a failed request costs nothing
+        await give_back(db, user_id, cost)   # a failed request costs nothing
         raise
 
 
@@ -247,34 +284,33 @@ async def models(body: ModelsBody, db=Depends(get_db)):
     return {"models": sorted({i for i in ids if re.fullmatch(r"[\w./:@-]{1,120}", i) and not NOT_WRITERS.search(i)})[:400]}
 
 
-@router.post("/rephrase")
-async def rephrase(body: TextBody, db=Depends(get_db)):
-    async def work():
-        found = await ask_model(
-            f"أعد صياغة هذا النص بثلاث طرق مختلفة بوضوح: الأولى أبسط، والثانية أكثر تصويرًا، والثالثة أشد إيجازًا. حافظ على المعنى والوقائع والأسماء.{about_kind(body.kind)}{about_refs(body.refs)}\n{quoted(body.text)}\n"
-            'الشكل: {"options": ["...", "...", "..."]}', body.own)
-        return {"options": strings(found, "options", 3, 6000)}
-    return await spend(body, db, work)
+NEW_TEXT = """اكتب نصًا جديدًا بحسب طلب الكاتب التالي، في صيغتين مختلفتين، ليوضع عند مؤشره مباشرة. ليكن طوله كما يطلب، فإن لم يحدد فمن جملتين إلى خمس.
+وافق ما قبله وما بعده في الصوت والزمن والأسماء، ولا تكرر شيئًا منه. أعطه النص وحده، دون مقدمة أو تعليق."""
 
 
-@router.post("/continue")
-async def carry_on(body: TextBody, db=Depends(get_db)):
-    async def work():
-        found = await ask_model(
-            f"أكمل من حيث توقف هذا النص، باقتراحين مختلفين في الاتجاه، كل منهما من جملتين إلى أربع. لا تكرر النص، ولا تختم القصة.{about_kind(body.kind)}{about_refs(body.refs)}\n{quoted(body.text)}\n"
-            'الشكل: {"options": ["...", "..."]}', body.own)
-        return {"options": strings(found, "options", 2, 3000)}
-    return await spend(body, db, work)
+def writes(path, task, shape, key, most, longest):
+    """One kind of writing help. The page decides how much of the text around comes with it."""
+    @router.post(path)
+    async def answer(body: TextBody, db=Depends(get_db)):
+        async def work():
+            found = await ask_model(f"{NEW_TEXT if body.insert else task}{about_kind(body.kind)}{about_ask(body.ask)}{material(body)}\nالشكل: {shape}", body.own)
+            return {key: strings(found, key, most, longest)}
+        return await spend(body, db, work)
+    return answer
 
 
-@router.post("/inspire")
-async def inspire(body: TextBody, db=Depends(get_db)):
-    async def work():
-        found = await ask_model(
-            f"اقترح أربع أفكار تساعد الكاتب على المتابعة: أسئلة أو منعطفات أو تفاصيل حسية تخص هذا النص بعينه. كل فكرة جملة أو جملتان. لا تكتب النص بدلًا منه.{about_kind(body.kind)}{about_refs(body.refs)}\n{quoted(body.text)}\n"
-            'الشكل: {"ideas": ["...", "...", "...", "..."]}', body.own)
-        return {"ideas": strings(found, "ideas", 4, 600)}
-    return await spend(body, db, work)
+rephrase = writes("/rephrase", "أعد صياغة هذا النص بثلاث طرق مختلفة بوضوح: الأولى أبسط، والثانية أكثر تصويرًا، والثالثة أشد إيجازًا. حافظ على المعنى والوقائع والأسماء.",
+                  '{"options": ["...", "...", "..."]}', "options", 3, 6000)
+carry_on = writes("/continue", "أكمل من حيث توقف هذا النص، باقتراحين مختلفين في الاتجاه، كل منهما من جملتين إلى أربع. لا تكرر النص، ولا تختم القصة.",
+                  '{"options": ["...", "..."]}', "options", 2, 3000)
+longer = writes("/longer", "اكتب هذا النص أطول، في صيغتين مختلفتين، كل منهما ضعفا الأصل أو ثلاثة أضعافه: توسّع في التفاصيل والحركة والحواس مما يحتمله النص. حافظ على المعنى والترتيب والأسماء، ولا تضف حدثًا يغيّر ما بعده.",
+                '{"options": ["...", "..."]}', "options", 2, 9000)
+summary = writes("/summary", "لخّص هذا النص بأمانة في صيغتين: الأولى جملة واحدة، والثانية فقرة قصيرة. لا تضف رأيًا ولا معلومة ليست فيه.",
+                 '{"options": ["...", "..."]}', "options", 2, 3000)
+inspire = writes("/inspire", "اقترح أربع أفكار تساعد الكاتب على المتابعة: أسئلة أو منعطفات أو تفاصيل حسية تخص هذا النص بعينه. كل فكرة جملة أو جملتان. لا تكتب النص بدلًا منه.",
+                 '{"ideas": ["...", "...", "...", "..."]}', "ideas", 4, 600)
+custom = writes("/custom", "نفّذ طلب الكاتب التالي على هذا النص، في صيغتين مختلفتين. أعطه النص الناتج وحده، جاهزًا ليوضع في مكانه، دون مقدمة أو تعليق.",
+                '{"options": ["...", "..."]}', "options", 2, 9000)
 
 
 # ---------- comparing Arabic names ----------
