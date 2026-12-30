@@ -33,7 +33,9 @@ def outside(request):
     host, q = request.url.host, dict(request.url.params)
     if request.url.path.endswith("/models"):
         return httpx.Response(200, json={"data": [{"id": "models/gemini-x"}, {"id": "text-embedding-1"}, {"id": "b/writer:free"}]}) if request.headers["authorization"] == "Bearer own-key-123456" else httpx.Response(400, json={"error": "bad"})
-    if host in ("model.test", "api.groq.com"):
+    if request.url.path.endswith("/key"):
+        return httpx.Response(200, json={"data": {"limit": 10, "limit_remaining": 7.5, "free_model_daily_requests": {"limit": 50, "remaining": 38, "used": 12}}}) if request.headers["authorization"] == "Bearer own-key-123456" else httpx.Response(401)
+    if host in ("model.test", "api.groq.com", "api.openai.com", "generativelanguage.googleapis.com"):
         body = json.loads(request.content)
         asked.append((request, body))
         reply = answer["now"](body) if callable(answer["now"]) else answer["now"]
@@ -189,6 +191,18 @@ async def run():
         assert await post("/ai/rephrase", token=a, text="x", own=own) == {"options": ["بمفتاحي"]}
         request, body = asked[-1]
         assert str(request.url) == "https://api.groq.com/openai/v1/chat/completions" and request.headers["authorization"] == "Bearer own-key-123456" and body["model"] == "b/writer:free"
+        said = {"choices": [{"message": {"content": '{"options": ["س"]}'}}]}
+        counted = lambda body: httpx.Response(200, json=said, headers={"x-ratelimit-remaining-requests": "998", "x-ratelimit-limit-requests": "1000"})
+        answer["now"] = counted
+        assert (await post("/ai/rephrase", token=a, text="x", own=own))["key_left"] == {"left": 998, "limit": 1000, "per": "day"}
+        assert (await post("/ai/rephrase", token=a, text="x", own={**own, "service": "openai"}))["key_left"]["per"] == "window"
+        assert "key_left" not in await post("/ai/rephrase", token=a, text="x", own={**own, "service": "gemini"})
+        assert await post("/ai/key-left", token=a, own=own) == {"key_left": None}
+        router_key = {"service": "openrouter", "key": "own-key-123456", "model": "b/writer:free"}
+        assert (await post("/ai/key-left", token=a, own=router_key))["key_left"] == {"left": 38, "limit": 50, "per": "day"}
+        assert (await post("/ai/key-left", token=a, own={**router_key, "model": "b/writer"}))["key_left"] == {"left": 7.5, "limit": 10, "per": "usd"}
+        assert await post("/ai/key-left", token=a, own={**router_key, "key": "wrong-key-0000"}) == {"key_left": None}
+        await post("/ai/key-left", 401, token="1.x", own=router_key)
         for reply, status, code in [(httpx.Response(401), 502, "AI_OWN_REJECTED"), (httpx.Response(429), 429, "AI_OWN_LIMIT"), (httpx.Response(503), 502, "AI_UNAVAILABLE")]:
             answer["now"] = lambda body, reply=reply: reply
             assert (await post("/ai/rephrase", status, token=a, text="x", own=own))["detail"] == {"code": code}

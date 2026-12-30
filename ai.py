@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 from typing import Literal
 from sqlalchemy import func, select, text
 
@@ -97,6 +97,15 @@ def read_json(answer):
         return None
 
 
+def left_in(service, headers):
+    """Groq's request numbers are always for the day; OpenAI does not say which window its are for.
+    Gemini says nothing, and OpenRouter has an address of its own for it."""
+    left, limit = headers.get("x-ratelimit-remaining-requests", ""), headers.get("x-ratelimit-limit-requests", "")
+    if service not in ("groq", "openai") or not (left.isdecimal() and limit.isdecimal()):
+        return None
+    return {"left": int(left), "limit": int(limit), "per": "day" if service == "groq" else "window"}
+
+
 async def ask_model(request, own=None, creative=0.8):
     key = own.key if own else os.getenv("AI_API_KEY", "").strip()
     if not key:
@@ -111,6 +120,8 @@ async def ask_model(request, own=None, creative=0.8):
             except httpx.HTTPError as e:
                 print(f"AI service unreachable: {type(e).__name__}")
                 fail(502, "AI_UNAVAILABLE")
+            if own:
+                own._left = left_in(own.service, r.headers) or own._left
             if r.status_code == 429:
                 fail(429, "AI_OWN_LIMIT" if own else "AI_BUSY")
             if r.status_code == 400 and "response_format" in body:
@@ -146,6 +157,7 @@ class OwnKey(BaseModel):
     service: Service
     key: str = KEY
     model: str = Field(pattern=r"^[\w./:@-]{1,120}$")
+    _left: dict | None = PrivateAttr(None)      # what the service said is left, after a request
 
 
 class Reference(BaseModel):
@@ -243,7 +255,8 @@ async def spend(body, db, work):
         if len(body.before) + len(body.after) > MOST:
             fail(413, "AI_TOO_LONG")
     if body.own:
-        return await work()
+        done = await work()
+        return {**done, "key_left": body.own._left} if body.own._left else done
     cost = cost_of(body)
     left = await take(db, user_id, cost)
     try:
@@ -286,6 +299,31 @@ async def models(body: ModelsBody, db=Depends(get_db)):
 
 NEW_TEXT = """اكتب نصًا جديدًا بحسب طلب الكاتب التالي، في صيغتين مختلفتين، ليوضع عند مؤشره مباشرة. ليكن طوله كما يطلب، فإن لم يحدد فمن جملتين إلى خمس.
 وافق ما قبله وما بعده في الصوت والزمن والأسماء، ولا تكرر شيئًا منه. أعطه النص وحده، دون مقدمة أو تعليق."""
+
+
+class KeyBody(BaseModel):
+    token: str
+    own: OwnKey
+
+
+@router.post("/key-left")
+async def key_left(body: KeyBody, db=Depends(get_db)):
+    """What is left on the writer's own key, asked without spending a request. Only OpenRouter can say."""
+    await lease_for(body.token, db)
+    if body.own.service != "openrouter":
+        return {"key_left": None}
+    try:
+        async with httpx.AsyncClient(timeout=15, transport=_transport) as client:
+            r = await client.get(SERVICES["openrouter"] + "/key", headers={"Authorization": f"Bearer {body.own.key}"})
+        data = r.json()["data"] if r.status_code == 200 else {}
+        free, money = data.get("free_model_daily_requests"), data.get("limit_remaining")
+        if body.own.model.endswith(":free") and isinstance(free, dict):
+            return {"key_left": {"left": int(free["remaining"]), "limit": int(free["limit"]), "per": "day"}}
+        if isinstance(money, (int, float)):
+            return {"key_left": {"left": round(money, 2), "limit": round(data.get("limit") or money, 2), "per": "usd"}}
+    except (httpx.HTTPError, ValueError, KeyError, TypeError):
+        pass
+    return {"key_left": None}
 
 
 def writes(path, task, shape, key, most, longest):
