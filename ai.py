@@ -17,6 +17,7 @@ import html
 import json
 import os
 import re
+from urllib.parse import quote_plus
 import unicodedata
 from datetime import datetime, timezone
 
@@ -448,10 +449,12 @@ def same_book(title, author, their_title, their_authors):
 
 
 async def in_open_library(client, title, author):
-    found = await get_json(client, "https://openlibrary.org/search.json", {"q": f"{title} {author}", "limit": 8, "fields": "key,title,author_name,first_publish_year"})
+    found = await get_json(client, "https://openlibrary.org/search.json", {"q": f"{title} {author}", "limit": 8, "fields": "key,title,author_name,first_publish_year,ebook_access"})
     for d in found.get("docs") or []:
         if same_book(title, author, d.get("title"), d.get("author_name") or []) and str(d.get("key", "")).startswith("/works/"):
-            return {"url": f"https://openlibrary.org{d['key']}", "catalogue": "Open Library", "year": d.get("first_publish_year")}
+            url = f"https://openlibrary.org{d['key']}"
+            way = {"public": "free", "borrowable": "borrow"}.get(d.get("ebook_access"))
+            return {"url": url, "catalogue": "Open Library", "year": d.get("first_publish_year"), "get": [{"how": way, "where": "Open Library", "url": url}] if way else []}
     return None
 
 
@@ -464,13 +467,32 @@ async def in_google_books(client, title, author):
         v = item.get("volumeInfo") or {}
         if same_book(title, author, v.get("title"), v.get("authors") or []) and re.fullmatch(r"[\w-]{6,20}", str(item.get("id", ""))):
             year = re.match(r"\d{4}", v.get("publishedDate") or "")
-            return {"url": f"https://books.google.com/books?id={item['id']}", "catalogue": "Google Books", "year": int(year[0]) if year else None}
+            url, access, sale = f"https://books.google.com/books?id={item['id']}", item.get("accessInfo") or {}, item.get("saleInfo") or {}
+            ways = []
+            if access.get("viewability") == "ALL_PAGES" and access.get("publicDomain"):
+                ways.append({"how": "free", "where": "Google Books", "url": url})
+            elif access.get("viewability") == "PARTIAL":
+                ways.append({"how": "sample", "where": "Google Books", "url": url})
+            if sale.get("saleability") in ("FOR_SALE", "FOR_SALE_AND_RENTAL") and re.match(r"https://(play|books)\.google\.com/", str(sale.get("buyLink"))):
+                price = sale.get("retailPrice") or {}
+                ways.append({"how": "buy", "where": "Google Play", "url": sale["buyLink"],
+                             "price": f"{price['amount']:g} {str(price.get('currencyCode', ''))[:3]}" if isinstance(price.get("amount"), (int, float)) else None})
+            return {"url": url, "catalogue": "Google Books", "year": int(year[0]) if year else None, "get": ways}
     return None
 
 
 async def check_book(client, book):
     a, b = await asyncio.gather(in_google_books(client, book["title"], book["author"]), in_open_library(client, book["title"], book["author"]))
-    return {**book, **(a or b)} if a or b else None
+    if not (a or b):
+        return None
+    name = quote_plus(f"{book['title']} {book['author']}")
+    order = {"free": 0, "borrow": 1, "buy": 2, "sample": 3, "find": 4}
+    ways = [w for x in (a, b) if x for w in x["get"]] + [
+        {"how": "find", "where": "WorldCat", "url": f"https://search.worldcat.org/search?q={name}"},      # libraries that hold it
+        {"how": "shops", "where": "Neelwafurat", "url": f"https://www.google.com/search?q={quote_plus('site:neelwafurat.com ')}{name}"},   # printed copies, shipped from Beirut and Cairo
+        {"how": "shops", "where": "Google", "url": f"https://www.google.com/search?tbm=shop&q={name}"}]
+    return {**book, **(a or b), "catalogues": [x["catalogue"] for x in (a, b) if x], "year": (a or b)["year"] or (b or a)["year"],
+            "get": sorted(ways, key=lambda w: order.get(w["how"], 5))}
 
 
 @router.post("/books")

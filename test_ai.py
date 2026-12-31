@@ -56,11 +56,11 @@ def outside(request):
         real = {"رجال في الشمس": ("رجال في الشمس", "غسان كنفاني"), "كتاب مخترع": ("كتاب آخر تمامًا", "مؤلف آخر")}
         for title, (t, a) in real.items():
             if title in q["q"]:
-                return httpx.Response(200, json={"docs": [{"key": "/works/OL1W", "title": t, "author_name": [a], "first_publish_year": 1963}]})
+                return httpx.Response(200, json={"docs": [{"key": "/works/OL1W", "title": t, "author_name": [a], "first_publish_year": 1963, "ebook_access": "borrowable"}]})
         return httpx.Response(200, json={"docs": []})
     if host == "www.googleapis.com":
         if "موسم" in q["q"]:
-            return httpx.Response(200, json={"items": [{"id": "abcDEF123", "volumeInfo": {"title": "موسم الهجرة إلى الشمال: رواية", "authors": ["الطيب صالح"], "publishedDate": "1966-01"}}]})
+            return httpx.Response(200, json={"items": [{"id": "abcDEF123", "volumeInfo": {"title": "موسم الهجرة إلى الشمال: رواية", "authors": ["الطيب صالح"], "publishedDate": "1966-01"}, "accessInfo": {"viewability": "PARTIAL", "publicDomain": False}, "saleInfo": {"saleability": "FOR_SALE", "buyLink": "https://play.google.com/store/books/details?id=abcDEF123", "retailPrice": {"amount": 4.99, "currencyCode": "USD"}}}]})
         return httpx.Response(429, json={})
     raise AssertionError(host)
 
@@ -179,6 +179,8 @@ async def run():
         answer["now"] = {"books": [{"title": t, "author": w, "why": "س"} for t, w in [("رجال في الشمس", "غسان كنفاني"), ("كتاب مخترع", "لا أحد"), ("موسم الهجرة إلى الشمال", "الطيب صالح"), ("الأيام", "طه حسين")]] + [{"title": 3}]}
         r = await post("/ai/books", token=a, kinds=["رواية"], topics=["البحر"], words_per_sentence=12.5, skip=["الأيّام"])
         assert [(x["title"], x["catalogue"], x["year"]) for x in r["books"]] == [("رجال في الشمس", "Open Library", 1963), ("موسم الهجرة إلى الشمال", "Google Books", 1966)]
+        assert [[w["how"] for w in x["get"]] for x in r["books"]] == [["borrow", "find", "shops", "shops"], ["buy", "sample", "find", "shops", "shops"]] and r["books"][1]["get"][0]["price"] == "4.99 USD"
+        assert all(w["url"].startswith("https://") for x in r["books"] for w in x["get"]) and r["books"][0]["catalogues"] == ["Open Library"]
         assert r["suggested"] == 3 and r["confirmed"] == 2
         await post("/ai/books", 400, token=a)
         ok("Only books that a catalogue confirms are shown; an invented one is dropped.")
